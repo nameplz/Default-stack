@@ -1407,7 +1407,7 @@ class TeamUpTest(unittest.TestCase):
             ids["after"]: f"← #{ids['running']}",
             ids["rejected"]: "← gate qa",
         })
-        self.assertEqual(groups["done"], {ids["abandoned"]: "abandoned", ids["delivered"]: "전달됨"})
+        self.assertEqual(groups["done"], {ids["abandoned"]: "포기됨", ids["delivered"]: "전달됨"})
         listed = [task for group in groups.values() for task in group]
         self.assertEqual(sorted(listed), sorted(ids.values()))
         path = self.db.parent / "board.html"

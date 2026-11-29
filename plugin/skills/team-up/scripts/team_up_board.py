@@ -152,7 +152,20 @@ def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr,
             return "merging", "→ " + ", ".join(waiting), {"dependents": waiting}
     if succeeded:
         return "done", "머지됨" if task["merged_commit"] else "전달됨", {}
-    return "done", latest["outcome"] or "closed", {"abandon_reason": latest["abandon_reason"]}
+    outcome = latest["outcome"]
+    if latest["abandon_reason"]:
+        outcome = "abandoned"
+    elif latest["taken_over"]:
+        outcome = "taken-over"
+    group, fact = {
+        "abandoned": ("done", "포기됨"),
+        "taken-over": ("done", "인계됨"),
+        "failure": ("needs_user", "실패"),
+        "incomplete": ("needs_user", "미완료"),
+        "stopped": ("needs_user", "중지됨"),
+        "start-failed": ("needs_user", "시작 실패"),
+    }.get(outcome, ("done", outcome or "closed"))
+    return group, fact, {"abandon_reason": latest["abandon_reason"]}
 
 
 def board(db, args, *, include_slots=False):
@@ -364,9 +377,9 @@ def board_finished(result):
 def board_html(db, args, db_path):
     if args.html is True:
         path = db_path.parent / "boards" / f"run-{args.run}.html"
-        path.parent.mkdir(exist_ok=True)
     else:
         path = args.html.expanduser().absolute()
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         while True:
             result = board(db, args, include_slots=True)
