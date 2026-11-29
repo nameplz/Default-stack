@@ -82,6 +82,9 @@ def pr_requires_hold(directory, remote):
 
 
 def path_matches(path, pattern):
+    pattern = pattern.removeprefix("./").lstrip("/")
+    if pattern.endswith("/"):
+        pattern += "**"
     parts = path.split("/")
     positions = {0}
     for glob in pattern.split("/"):

@@ -40,6 +40,7 @@ try:
         git,
         occupied_slots,
         record_merge,
+        repository_common_dir,
         run_row,
         task_row,
         timestamp,
@@ -150,12 +151,15 @@ def mark_merged(db, args):
     base = run["base"] or args.base
     if base != args.base:
         raise StateError(f"expected the run's base ref {base!r}")
-    sha = git("rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}")
-    base_sha = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}")
-    git("merge-base", "--is-ancestor", sha, base_sha)
+    git_dir = repository_common_dir(db)
+    sha = git("--git-dir", git_dir, "rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}")
+    base_sha = git("--git-dir", git_dir, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}")
+    git("--git-dir", git_dir, "merge-base", "--is-ancestor", sha, base_sha)
     with transaction(db):
         task = task_row(db, args.task)
-        if task["completed_at"] is None:
+        succeeded = db.execute("SELECT 1 FROM dispatches WHERE task_id = ? AND outcome = 'success'",
+                               (task["id"],)).fetchone()
+        if task["completed_at"] is None or succeeded is None:
             raise StateError("the task needs a successful completion report before recording a merge")
         return record_merge(db, task, base, sha)
 
@@ -308,8 +312,8 @@ def begin(db, args):
                 raise StateError(f"PR #{pr['number']} reached {PR_FIX_LIMIT} fix rounds; user review is required")
             if not slot_available(db, run_row(db, dispatch["run_id"])):
                 raise StateError("no run slot is available for the follow-up")
-            if fixing_pr and pr["auto_merge"]:
-                raise StateError(f"disable auto-merge on PR #{pr['number']} and run pr-sync before starting a fix")
+            if pr is not None and pr["dispatch_id"] == dispatch["id"] and pr["auto_merge"]:
+                raise StateError(f"disable auto-merge on PR #{pr['number']} and run pr-sync before starting a follow-up")
             check_worktree_claim(db, dispatch["worktree"], args.dispatch)
             if fixing_pr:
                 db.execute("UPDATE pull_requests SET fix_rounds = fix_rounds + 1, updated_at = ? WHERE id = ?",
@@ -448,6 +452,12 @@ def exited(db, args):
         phase, outcome = "waiting", None
     db.execute("UPDATE dispatches SET phase = ?, outcome = ?, exited_at = ?, exit_code = ? WHERE id = ?",
                (phase, outcome, timestamp(), args.code, args.dispatch))
+    if outcome == "abandoned":
+        db.execute(
+            """UPDATE tasks SET completed_at = NULL WHERE id = ? AND merged_commit IS NULL
+            AND NOT EXISTS (SELECT 1 FROM dispatches WHERE task_id = tasks.id AND outcome = 'success')""",
+            (dispatch["task_id"],),
+        )
     dispatch_event(db, dispatch, "exited", code=args.code, stopped=args.stopped, phase=phase, outcome=outcome)
     return brief(db, args.dispatch)
 
