@@ -363,9 +363,9 @@ def connect(path, repo_common_dir=None):
                     raise StateError("could not enable SQLite WAL mode")
         else:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version in (3, 4, 5, 6):
-                raise StateError(f"database schema version {version} at {path}; run init with --db pointing "
-                                 "to this file to upgrade")
+            if version in (3, 4, 5, 6, 7):
+                raise StateError(f"database schema version {version} at {path}; "
+                                 "v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.")
             if version != SCHEMA_VERSION:
                 raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
                                  "keep the existing DB and run init with a new --db path")

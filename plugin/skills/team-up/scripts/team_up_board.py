@@ -166,8 +166,6 @@ def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr,
             if latest["phase"] == "waiting" and latest["exit_code"] != 0:
                 details["exit_code"] = latest["exit_code"]
             return "needs_user", pending[0]["text"], details
-        if latest["phase"] == "waiting" and not latest["stop_requested"]:
-            return "needs_user", "질문 답변 전달 대기", {"phase": "waiting", "exit_code": latest["exit_code"]}
         return "in_progress", elapsed(latest["reserved_at"], now), {"phase": latest["phase"]}
     if latest is None:
         undecided = [g["name"] for g in gates if g["decision"] is None]

@@ -429,7 +429,7 @@ GitHub can merge an armed PR between polls. If other actors can push to an armed
 
 ## Report progress with the board
 
-When you report progress to the user, run `board <run-id>` and show its output as is. It is read-only and places each Task in one group: 내 차례 (unanswered questions, undecided gates, failed, stopped, or incomplete Dispatches, three start failures, and PRs needing user action), 진행 중 (open Dispatches and ready Tasks marked 대기열), 검토 대기, 머지 중, 막힘 (with `←` naming what the Task waits on), and 완료. Lead with the 내 차례 items. Use `board <run-id> --json` when you need the same groups as data, and `status` when you need the raw records.
+When you report progress to the user, run `board <run-id>` and show its output as is. It is read-only and places each Task in one group: 내 차례 (unanswered questions, undecided gates, failed, stopped, or incomplete Dispatches, three start failures, and PRs needing user action), 진행 중 (open Dispatches and ready Tasks marked 대기열), 검토 대기, 머지 중, 막힘 (with `←` naming what the Task waits on), and 완료. A waiting Dispatch with an unanswered question stays in 내 차례. After you save the answer with `answer`, that open Dispatch is 진행 중 until `begin`. Lead with the 내 차례 items. Use `board <run-id> --json` or `board <run-id> --html` for the same groups, and `status` when you need the raw records.
 
 Running Dispatches show their reported step and text, worktree diff stats, last update time, and a stall marker after 30 minutes without a heartbeat or progress report. The coordinator counts changes against `HEAD` and includes untracked files. Binary files contribute zero lines.
 
