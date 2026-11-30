@@ -14,7 +14,7 @@ Use `claude`, `codex`, or `cursor` for new Tasks. agy remains available as an in
 
 Use the local script's `--help` for command arguments. The examples put `--db` before the subcommand. Replace the shell variables and example values with the actual Run values. Replace the example `python3` with the selected executable if you use a different one.
 
-v3·v4·v5·v6 DB는 기존 절대 경로에 `init`을 실행해 v7으로 이관한다. v6의 실행 중인 워커는 이전 CLI로 종료를 확인하고 상태를 조정한 뒤 SQLite 백업을 남긴다. 코디네이터와 워커 CLI를 함께 교체한다. 이관 뒤 이전 CLI가 v7 DB를 열 수 없으므로 되돌릴 때는 백업과 이전 CLI를 함께 사용한다. v2 이하 DB는 이력을 위해 보존하고 새 절대 경로에 `init`을 실행한다.
+v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다. 실행 중인 v6 워커는 이전 CLI로 종료를 확인하고 상태를 조정한다. SQLite 백업을 남기고 코디네이터와 워커 CLI를 함께 교체한다. 이전 버전으로 돌아갈 때는 백업과 이전 CLI를 함께 사용한다. v2 이하 DB는 이력을 위해 보존하고 새 절대 경로에 `init`을 실행한다.
 
 ### Existing agy records
 
@@ -117,7 +117,24 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 
    외부 작업을 확인할 수 없으면 `resume-same --defer side-effects-unconfirmed`을, 호스트 승인이 없으면 `--defer host-approval-required`를 기록한다. 취득한 뒤 실제 셸 승인이 거절되면 시작 허가 전에 `--release-token "$claim_token"`으로 반환한다. 보드와 `status`에서 조치 사유를 볼 수 있다.
 
-5. `worker-reconcile "$dispatch" --turn "$next_turn"`로 새 턴을 조정한다. [수동 재개의 픽업 절차](#codex-워커의-수동-재개)와 같은 시작 토큰과 종료 확인을 적용한다. 첫 자동 시작 허가에서 1회가 차감된다. 다음 미완료는 사용자 차례로 보낸다. 시작 전 예약은 최초 예약 후 24시간에 만료된다.
+5. `worker-reconcile "$dispatch" --turn "$next_turn"`로 새 턴을 조정한다. [수동 재개의 픽업 절차](#codex-워커의-수동-재개)와 같은 시작 토큰과 종료 확인을 적용한다. 첫 자동 시작 허가에서 1회가 차감된다. 다음 정상 미완료는 사용자 차례로 보낸다. 시작 전 예약은 최초 예약 후 24시간에 만료된다.
+
+### 워커 사용 한도
+
+`worker-reconcile`은 실제 종료와 stdout·stderr의 EOF를 확인하고 현재 턴의 최종 결과를 판독한다. 후보 신호와 사용자 조치 사유는 보드와 `status`에서 확인한다. `usage_limit`은 `worker_exits`에 표시되며 Codex는 `codex_exits`에서도 확인할 수 있다. 완료 보고, 질문, 취소, 호스트 승인 차단의 우선순위는 기존 절차를 따른다. 한도 확인이 필요하면 같은 계정·제공자·모델 버킷의 상태를 확인하고 자연 리셋 뒤 기존 호스트 승인 절차로 이어간다.
+
+| 워커 | 사용 한도 자동 예약 | 보드에서 확인할 내용 |
+| --- | --- | --- |
+| Claude | 꺼짐 | 기존 `json` 런처의 실패는 수동으로 처리한다. 단계 2의 `worker-turn` 스트림에서 현재 턴의 최종 429와 일치하는 구조화 창이 있으면 후보로 표시한다. |
+| Codex | 꺼짐 | `exec --json`의 날짜·분 단위 현지 시각은 안내에 사용한다. App Server의 같은 계정·제공자·모델 버킷 재조회는 어댑터 계약과 fixture로 검증했다. |
+| Cursor | 꺼짐 | 명시적인 사용량 소진 신호는 수동 조치로 표시한다. |
+| agy | 워커 미지원 | 초기화 API의 HTTP 429는 일반 시작 오류다. |
+
+마스킹한 정상·모의 fixture를 통과했다. 실제 CLI 한도 신호 확인은 네 CLI 모두 자연 발생한 headless 실패 기록 0건이다. 자동 예약 활성 워커는 0개다. 활성화하려면 지원 버전의 자연 발생 headless 실패를 출력, 인증 유형, 관찰 시각, 종료 코드와 함께 마스킹해 보관한다. 해당 워커·버전·신호를 [허용 목록](../skills/team-up/scripts/team_up_limits.py)에 등록하고, 실제 실패 턴에 계정·제공자·모델 버킷을 연결할 수 있는 호스트 어댑터를 검증한다. Claude 계정의 기존 `json` 런처에 적용하려면 스트림의 세션 ID와 권한·종료 결과 보존부터 검증한다.
+
+활성화된 워커의 예약은 `--auto-continue` Run에서만 생긴다. 차단 중인 창의 가장 늦은 절대 리셋에 15~60초를 더한다. 최초 예약의 24시간 절대 마감과 Dispatch 전체 자동 시작 허가 3회를 적용한다. 정상 미완료 시작 허가는 그중 최대 1회다. 계정별로 같은 DB의 여러 Run에 걸쳐 사용 한도 재개를 한 번에 하나만 시작한다. 재개한 턴이 다시 차단되면 해당 계정의 나머지 예약도 각 모델 버킷에서 다시 확인한다. 운영 중 DB가 분리된 경우 직렬화 범위는 각 DB다.
+
+기한이 된 예약은 시작 취득 및 실제 기동 허가 시 계정·버킷의 차단 상태를 다시 읽는다. 아직 차단돼 있고 유효한 새 시각이 있으면 기존 마감 안에서 예약을 옮긴다. 차단 근거 또는 리셋이 누락됐거나 상충하거나, 이미 지났거나 24시간을 넘으면 수동으로 처리한다. 인증·결제·추가 크레딧 조치 또는 계정·모델 변경도 사용자 차례다. 재조회가 없는 워커는 정확한 절대 리셋과 변경 없는 계정을 확인하고 해당 신호 정책에서 명시적으로 승인한 경우에 한해 첫 시작을 검토한다. 시작 취득, 기동 승인, 슬롯, 취소는 [자동 재개](#정상-미완료-턴-자동-재개)의 절차를 사용한다.
 
 ### agy coordinator
 

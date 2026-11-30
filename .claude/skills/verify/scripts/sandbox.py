@@ -26,6 +26,7 @@ FILE = "README.md"
 V4_REVISION = "c94b299"
 V5_REVISION = "a0c2f88"
 V6_REVISION = "1d7ac51"
+V7_REVISION = "b7e21cd"
 
 
 class Sandbox:
@@ -736,6 +737,57 @@ def migrate_v7(box, run):
     return migrate_legacy_db(box, 6, V6_REVISION)
 
 
+def migrate_v8(box, run):
+    legacy_dir = box.root / "v7"
+    legacy_dir.mkdir()
+    for name in ("team_up.py", "team_up_board.py", "team_up_codex.py", "team_up_db.py", "team_up_host.py",
+                 "team_up_pr.py", "team_up_resume.py"):
+        path = SCRIPT.with_name(name).relative_to(SOURCE)
+        (legacy_dir / name).write_text(box.git("show", f"{V7_REVISION}:{path}"))
+    legacy = legacy_dir / SCRIPT.name
+    old_db = legacy_dir / "legacy.db"
+
+    def cli(script, *args, **options):
+        return box.command(PYTHON, script, "--db", old_db, *args, **options)
+
+    old = json.loads(cli(legacy, "init").stdout)
+    run_id = json.loads(cli(legacy, "run-create", "--goal", "v7 예약 보존", "--slots", 2, "--auto-continue").stdout)["id"]
+    task = json.loads(cli(legacy, "task-create", run_id, "--worker", "codex", "--goal", "이관할 예약",
+                          "--scope", "read-only", "--evidence", "검증 결과").stdout)["id"]
+    dispatch = json.loads(cli(legacy, "reserve", run_id, "--task", task, "--worktree", box.worker,
+                              "--branch", "worker").stdout)["id"]
+    cli(legacy, "begin", dispatch)
+    cli(legacy, "started", dispatch, "--turn", 1, "--runtime", "합성 실행", "--session", "합성 세션")
+    cli(legacy, "exited", dispatch, "--turn", 1, "--code", 0)
+    now = int(time.time())
+    head = box.git("rev-parse", "HEAD", cwd=box.worker).strip()
+    with closing(sqlite3.connect(old_db)) as db, db:
+        db.execute("UPDATE dispatches SET phase = 'resume-pending' WHERE id = ?", (dispatch,))
+        db.execute("""INSERT INTO resume_attempts (dispatch_id, from_turn, next_turn, trigger, mode, resume_after,
+                   deadline, state, session, worktree, branch, confirmed_head)
+                   VALUES (?, 1, 2, 'normal-incomplete', 'auto', ?, ?, 'pending', '합성 세션', ?, 'worker', ?)""",
+                   (dispatch, now, now + 3600, str(box.worker), head))
+    before = json.loads(cli(legacy, "status", run_id).stdout)
+    denied = cli(SCRIPT, "status", run_id, allowed=(1,))
+    upgrade = json.loads(cli(SCRIPT, "init").stdout)
+    current = json.loads(cli(SCRIPT, "status", run_id).stdout)
+    repeated = json.loads(cli(SCRIPT, "init").stdout)
+    rejected = cli(legacy, "status", run_id, allowed=(1,))
+    with closing(sqlite3.connect(old_db)) as db:
+        integrity = db.execute("PRAGMA integrity_check").fetchall()
+        foreign_keys = db.execute("PRAGMA foreign_key_check").fetchall()
+        usage_rows = db.execute("SELECT count(*) FROM usage_limit_reservations").fetchone()[0]
+    box.save("migration-v7-to-v8.json", {"before": before, "after": current, "upgrade": upgrade,
+                                        "repeat_init": repeated, "integrity": integrity, "foreign_keys": foreign_keys})
+    return {
+        "one_init_upgrades_v7_to_v8": old["schema_version"] == 7 and upgrade["schema_version"] == 8
+        and "version 7" in denied.stderr and "version 8" in rejected.stderr,
+        "reservation_and_due_state_preserved": before == current and len(current["due_resumes"]) == 1
+        and current["due_resumes"][0]["dispatch_id"] == dispatch and usage_rows == 0,
+        "repeat_init_and_integrity": upgrade == repeated and integrity == [("ok",)] and foreign_keys == [],
+    }
+
+
 def sqlite_backup(source, target):
     with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(target)) as backup:
         db.backup(backup)
@@ -836,7 +888,7 @@ def migrate_legacy_db(box, version, revision):
     after = json.loads(migrated("status", old_run).stdout)
     if version == 6:
         rejected = box.command(PYTHON, legacy_script, "--db", legacy_db, "status", old_run, allowed=(1,))
-        extra["old_binary_rejects_upgraded_db"] = "schema version 7" in rejected.stderr
+        extra["old_binary_rejects_upgraded_db"] = "schema version 8" in rejected.stderr
         extra["retry_and_pr_links_preserved"] = (after["dispatches"][-1]["retry_of"] == original
                                                  and after["pull_requests"][0]["dispatch_id"] == pr_dispatch)
     note = json.loads(migrated("note", old_run, "A new note on the preserved Run").stdout)
@@ -865,7 +917,7 @@ def migrate_legacy_db(box, version, revision):
     return {
         "init_required": legacy_init["schema_version"] == version and denied.returncode == 1
         and "run init" in denied.stderr,
-        "in_place_upgrade_is_idempotent": init["schema_version"] == 7 and init["db"] == legacy_init["db"]
+        "in_place_upgrade_is_idempotent": init["schema_version"] == 8 and init["db"] == legacy_init["db"]
         and init == repeated and before_repeat == after_repeat and integrity == [("ok",)] and foreign_keys == [],
         "history_and_defaults_preserved": preserved
         and {key: after["run"][key] for key in before["run"]} == before["run"]
@@ -907,6 +959,19 @@ def auto_continue(box, run):
             "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}
 
 
+def usage_limits(box, run):
+    tests = SCRIPT.parent / "tests"
+    box.env["VERIFY_TEAM_UP_AUTO_EVIDENCE"] = str(box.evidence)
+    result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_limits.py",
+                         allowed=(0, 1), timeout=150)
+    evidence = {
+        "production-disabled", "deadline-and-jitter", "cancel-and-approval", "shared-account", "invalid-usage",
+        "start-budget",
+    }
+    return {"usage_limit_cli_cases_passed": result.returncode == 0,
+            "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}
+
+
 JOURNEYS = {
     "lifecycle": (lifecycle, 1),
     "questions": (questions, 1),
@@ -920,8 +985,10 @@ JOURNEYS = {
     "pr-follow-up": (pr_follow_up, 1),
     "migration-v6": (migrate_v6, 1),
     "migration-v7": (migrate_v7, 1),
+    "migration-v8": (migrate_v8, 1),
     "resume-same": (resume_same, 1),
     "auto-continue": (auto_continue, 1),
+    "usage-limits": (usage_limits, 1),
     "cursor-claude-cap": (cursor_claude_cap, 4),
 }
 

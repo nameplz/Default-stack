@@ -43,6 +43,13 @@ if not resume:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"type": "session_meta", "payload": {"id": session, "cwd": os.getcwd()}}))
 mode = os.environ.get("FIXTURE_MODE", "normal")
+if mode == "limit":
+    output = json.loads(Path(os.environ["FIXTURE_LIMIT_OUTPUT"]).read_text())
+    for event in output["events"]:
+        print(json.dumps(event).replace("SESSION", session), flush=True)
+    print(output.get("stderr", ""), file=sys.stderr, end="", flush=True)
+    time.sleep(.08)
+    sys.exit(output["exit_code"])
 events = f["failure" if mode == "failure" else "normal"]
 if mode in ("denial", "intermediate"):
     events.insert(-1, f[mode])
@@ -62,7 +69,7 @@ sys.exit(1 if mode in ("failure", "nonzero", "empty", "hold-fail") else 0)
 """
 
 
-class AutoContinueTest(unittest.TestCase):
+class AutoHostFixture:
     def start(self, worker="codex", *, auto=True, slots=1):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -102,12 +109,12 @@ class AutoContinueTest(unittest.TestCase):
     def git(self, *args, cwd=None):
         return subprocess.check_output(["git", *map(str, args)], cwd=cwd or self.repo, env=self.env, text=True)
 
-    def add_worker(self, worker, branch):
+    def add_worker(self, worker, branch, run=1):
         tree = self.root / branch
         self.git("worktree", "add", "-qb", branch, tree)
-        task = self.cli("task-create", 1, "--worker", worker, "--goal", "합성 목표",
+        task = self.cli("task-create", run, "--worker", worker, "--goal", "합성 목표",
                         "--scope", "read-only", "--evidence", "합성 검증")["id"]
-        dispatch = self.cli("reserve", 1, "--task", task, "--worktree", tree, "--branch", branch)["id"]
+        dispatch = self.cli("reserve", run, "--task", task, "--worktree", tree, "--branch", branch)["id"]
         self.cli("begin", dispatch)
         return dispatch
 
@@ -143,6 +150,8 @@ class AutoContinueTest(unittest.TestCase):
         if directory := os.environ.get("VERIFY_TEAM_UP_AUTO_EVIDENCE"):
             (Path(directory) / f"{name}.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
+
+class AutoContinueTest(AutoHostFixture, unittest.TestCase):
     def test_normal_worker_twice_exits_and_resumes_once_after_ack(self):
         for worker in ("claude", "codex", "cursor"):
             with self.subTest(worker=worker):

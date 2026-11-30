@@ -26,6 +26,20 @@ BOARD_GROUPS = (
     ("blocked", "막힘"),
     ("done", "완료"),
 )
+USAGE_ACTIONS = {
+    "authentication-required": "워커 인증 확인 필요",
+    "billing-required": "워커 결제·지출 한도 확인 필요",
+    "credits-required": "워커 크레딧 확인 필요",
+    "reset-missing": "사용 한도 리셋 시각 확인 필요",
+    "reset-conflict": "사용 한도 리셋 정보 불일치",
+    "reset-past": "사용 한도 리셋 시각 경과",
+    "reset-too-far": "사용 한도 리셋까지 24시간 초과",
+    "recheck-unavailable": "사용 한도 재확인 필요",
+    "usage-context-changed": "워커 계정·제공자·모델 확인 필요",
+    "usage-signal-unverified": "사용 한도 확인 후 수동 재개",
+    "usage-start-limit": "사용 한도 자동 재개 횟수 소진",
+    "resume-window-expired": "사용 한도 자동 재개 기한 만료",
+}
 
 
 def elapsed(since, now):
@@ -119,11 +133,20 @@ def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr,
         reason = resume["action_reason"]
         details = {"phase": phase, "resume_after": resume["resume_after"], "resume_state": resume["state"],
                    "action_reason": reason}
+        if resume["trigger"] == "usage-limit":
+            details.update(trigger=resume["trigger"], deadline=resume["deadline"],
+                           usage_windows=resume["usage_windows"])
+            if resume["state"] in ("pending", "claimed") and time.time() >= resume["deadline"]:
+                reason = details["action_reason"] = "resume-window-expired"
+            if reason in USAGE_ACTIONS:
+                return "needs_user", USAGE_ACTIONS[reason], details
         if phase == "resume-pending":
             if reason == "host-approval-required":
                 return "needs_user", "재개 호스트 승인 필요", details
             if reason == "side-effects-unconfirmed":
                 return "needs_user", "직전 턴의 외부 작업 확인 필요", details
+            if resume["trigger"] == "usage-limit" and time.time() < resume["resume_after"]:
+                return "in_progress", "사용 한도 리셋 대기", details
             return "in_progress", "자동 재개 준비" if due else "자동 재개 슬롯 대기", details
         if reason in ("runtime-unconfirmed", "confirm-shutdown", "worker-not-created", "resume-context-changed",
                       "resume-window-expired"):
@@ -243,11 +266,21 @@ def board(db, args, *, include_slots=False):
             gates.get(task["id"], []), messages, prs.get(task["id"]), now,
             resumes.get(latest["id"]) if latest else None, bool(latest and latest["id"] in due),
         )
+        host_exit = host_exits.get((latest["id"], latest["turn"])) if latest else None
+        if host_exit and "usage_limit" in host_exit:
+            details["usage_limit"] = host_exit["usage_limit"]
         if latest and latest["phase"] == "closed" and latest["outcome"] == "failure":
-            host_exit = host_exits.get((latest["id"], latest["turn"]))
             if host_exit and host_exit["terminal"] == "approval-blocked":
                 group, fact = "needs_user", "호스트 승인 확인 필요"
                 details["action_reason"] = host_exit["terminal"]
+            usage = details.get("usage_limit", {})
+            if group == "needs_user" and usage.get("kind") in ("usage-limit-candidate", "action-required"):
+                reason = details.get("action_reason") or usage.get("action_reason")
+                fact = USAGE_ACTIONS.get(reason, fact if details.get("action_reason") else
+                                         "사용 한도 확인 후 수동 재개")
+                details["action_reason"] = reason
+                if usage.get("local_reset_hint"):
+                    fact += f" · 현지 시각 안내 {usage['local_reset_hint']}"
         if latest and latest["evidence"] and latest["exit_code"] not in (0, None):
             details["exit_code"] = latest["exit_code"]
             fact += f" · 호스트 종료 {latest['exit_code']}"
@@ -284,6 +317,9 @@ def render_board(result):
         lines.append(f"{group['title']} ({group['count']})")
         for task in group["tasks"]:
             facts = [task["fact"]]
+            if task.get("phase") == "resume-pending" and task.get("trigger") == "usage-limit":
+                due = datetime.fromtimestamp(task["resume_after"], timezone.utc).astimezone()
+                facts.append(f"{due:%m-%d %H:%M:%S %Z}")
             if task.get("stalled"):
                 facts.append("⚠ 정체")
             if task.get("progress_step") is not None:
@@ -348,7 +384,9 @@ def render_board_card(task, running):
     fact = escape(task["fact"])
     if task.get("phase") == "resume-pending":
         due = datetime.fromtimestamp(task["resume_after"], timezone.utc)
-        fact += f' · <time datetime="{due.isoformat()}">{due.astimezone():%H:%M:%S}</time>'
+        pattern = "%m-%d %H:%M:%S %Z" if task.get("trigger") == "usage-limit" else "%H:%M:%S"
+        label = escape(due.astimezone().strftime(pattern))
+        fact += f' · <time datetime="{due.isoformat()}">{label}</time>'
     markup = [
         '<article class="stalled">' if stalled else '<article>',
         f'<div class="task-meta"><strong>#{task["task_id"]}</strong> {escape(task["worker"])}</div>',
