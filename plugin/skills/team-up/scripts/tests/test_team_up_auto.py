@@ -1,0 +1,303 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+
+from test_team_up_resume import SCRIPT, THREAD
+
+
+FIXTURES = Path(__file__).with_name("fixtures") / "worker-exits.json"
+FAKE_WORKER = """
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+worker = "cursor" if Path(sys.argv[0]).name == "agent" else Path(sys.argv[0]).name
+session = os.environ["FIXTURE_THREAD"]
+args = sys.argv[1:]
+resume = session in args
+prompt = sys.stdin.read()
+root = Path(os.environ["HOME"])
+f = json.loads(Path(os.environ["FIXTURE_EVENTS"]).read_text())[worker]
+entry = {"worker": worker, "pid": os.getpid(), "same_session": resume,
+         "new_brief": all(term in prompt for term in ("Turn: 2", "합성 노트", "합성 지시", "합성 검증"))}
+with (root / "calls.jsonl").open("a") as file:
+    print(json.dumps(entry), file=file)
+if not resume:
+    workspace = re.sub(r"[^A-Za-z0-9-]", "-", os.getcwd())
+    if worker == "codex":
+        path = Path(os.environ["CODEX_HOME"]) / "sessions" / f"rollout-fixture-{session}.jsonl"
+    elif worker == "claude":
+        path = root / ".claude" / "projects" / workspace / f"{session}.jsonl"
+    else:
+        path = root / ".cursor" / "projects" / workspace.lstrip("-") / "agent-transcripts" / session / f"{session}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": session, "cwd": os.getcwd()}}))
+mode = os.environ.get("FIXTURE_MODE", "normal")
+events = f["failure" if mode == "failure" else "normal"]
+if mode in ("denial", "intermediate"):
+    events.insert(-1, f[mode])
+if mode != "empty":
+    for event in events:
+        print(json.dumps(event).replace("SESSION", session), flush=True)
+if mode == "truncated":
+    print('{"type":', end="", flush=True)
+if mode in ("hold", "hold-fail"):
+    (root / "ready").touch()
+    while not (root / "release").exists():
+        time.sleep(.01)
+if mode in ("failure", "stderr", "empty"):
+    print("ActionRequiredError: 사용량 한도", file=sys.stderr, flush=True)
+time.sleep(.08)
+sys.exit(1 if mode in ("failure", "nonzero", "empty", "hold-fail") else 0)
+"""
+
+
+class AutoContinueTest(unittest.TestCase):
+    def start(self, worker="codex", *, auto=True, slots=1):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.db = self.state / "run.db"
+        self.brief = self.state / "brief.txt"
+        self.brief.write_text("합성 입력\n")
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        for name in ("claude", "codex", "agent"):
+            path = bindir / name
+            path.write_text(f"#!{sys.executable}\n" + FAKE_WORKER)
+            path.chmod(0o700)
+        ps = bindir / "ps"
+        ps.write_text("#!/bin/sh\nprintf 'fixture-process-%s\\n' \"$2\"\n")
+        ps.chmod(0o700)
+        self.env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+                        HOME=str(self.root), TEAM_UP_DB=str(self.db), CODEX_HOME=str(self.root / ".codex"),
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", FIXTURE_THREAD=THREAD,
+                        FIXTURE_EVENTS=str(FIXTURES))
+        self.env.pop("CODEX_SANDBOX", None)
+        self.git("init", "-qb", "main", self.repo, cwd=self.root)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "합성 커밋", "--allow-empty")
+        self.head = self.git("rev-parse", "HEAD").strip()
+        self.cli("init")
+        opts = ("--auto-continue",) if auto else ()
+        run = self.cli("run-create", "--goal", "합성 실행", "--slots", slots, "--claude-slots", 1, *opts)
+        self.assertEqual(run["auto_continue"], auto)
+        self.dispatch = self.add_worker(worker, "worker")
+        self.cli("note", 1, "합성 노트")
+        self.cli("instruct", self.dispatch, "합성 지시")
+
+    def git(self, *args, cwd=None):
+        return subprocess.check_output(["git", *map(str, args)], cwd=cwd or self.repo, env=self.env, text=True)
+
+    def add_worker(self, worker, branch):
+        tree = self.root / branch
+        self.git("worktree", "add", "-qb", branch, tree)
+        task = self.cli("task-create", 1, "--worker", worker, "--goal", "합성 목표",
+                        "--scope", "read-only", "--evidence", "합성 검증")["id"]
+        dispatch = self.cli("reserve", 1, "--task", task, "--worktree", tree, "--branch", branch)["id"]
+        self.cli("begin", dispatch)
+        return dispatch
+
+    def command(self, *args, mode="normal"):
+        command = [sys.executable, str(SCRIPT), "--db", str(self.db), *map(str, args)]
+        return command, dict(cwd=self.repo, env=dict(self.env, FIXTURE_MODE=mode), text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def cli(self, *args, code=0, mode="normal"):
+        command, kwargs = self.command(*args, mode=mode)
+        result = subprocess.run(command, **kwargs, timeout=15)
+        self.assertEqual(result.returncode, code, result.stderr or result.stdout)
+        return result.stderr if code else json.loads(result.stdout)
+
+    def host(self, turn=1, *options, mode="normal"):
+        return self.cli("worker-turn", self.dispatch, "--turn", turn, "--host-approved", *options, mode=mode)
+
+    def first(self, mode="normal"):
+        return self.host(1, "--brief-file", self.brief, "--verify-command", "합성 검증", mode=mode)
+
+    def reconcile(self, turn=1):
+        return self.cli("worker-reconcile", self.dispatch, "--turn", turn)
+
+    def claim(self, owner="coordinator", *options, code=0, turn=1):
+        return self.cli("resume-same", self.dispatch, "--turn", turn, "--claim", owner, "--host-approved",
+                        "--confirmed-head", self.head, "--side-effects-checked", *options, code=code)
+
+    def calls(self):
+        path = self.root / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def save(self, name, data):
+        if directory := os.environ.get("VERIFY_TEAM_UP_AUTO_EVIDENCE"):
+            (Path(directory) / f"{name}.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    def test_normal_worker_twice_exits_and_resumes_once_after_ack(self):
+        for worker in ("claude", "codex", "cursor"):
+            with self.subTest(worker=worker):
+                self.start(worker)
+                self.first()
+                first = self.reconcile()
+                self.assertEqual((first["id"], first["turn"], first["phase"]), (self.dispatch, 1, "resume-pending"))
+                self.assertEqual(self.reconcile()["phase"], "resume-pending")
+                wait = self.cli("wait", 1, "--timeout", 2)
+                self.cli("ack", 1, wait["cursor"])
+                due = self.cli("wait", 1, "--timeout", .3)["due_resumes"]
+                self.assertEqual(due, wait["due_resumes"])
+                self.assertEqual(due[0]["worker"], worker)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    commands = [self.command("resume-same", self.dispatch, "--turn", 1, "--claim", owner,
+                                             "--host-approved", "--confirmed-head", self.head, "--side-effects-checked")
+                                for owner in ("pick-up-1", "pick-up-2")]
+                    claims = list(pool.map(lambda cmd: subprocess.run(cmd[0], **cmd[1]), commands))
+                self.assertEqual(sorted(result.returncode for result in claims), [0, 1])
+                token = next(json.loads(x.stdout)["token"] for x in claims if x.returncode == 0)
+                self.cli("instruct", self.dispatch, "합성 추가 지시")
+                self.host(2, "--token", token)
+                last = self.reconcile(2)
+                self.assertEqual((last["id"], last["turn"], last["outcome"]), (self.dispatch, 2, "incomplete"))
+                self.assertEqual(self.reconcile()["turn"], 2)
+                self.cli("exited", self.dispatch, "--turn", 1, "--code", 1, "--host-evidence", code=1)
+                status = self.cli("status", 1)
+                self.assertEqual(len(status["resume_attempts"]), 1)
+                self.assertIsNotNone(status["resume_attempts"][0]["authorized_at"])
+                self.assertEqual(status["due_resumes"], [])
+                self.assertEqual(last["session"], first["session"])
+                calls = self.calls()
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(calls[1]["same_session"] and calls[1]["new_brief"])
+                self.save(f"normal-{worker}", {"calls": calls, "status": status, "due_after_ack": due})
+
+    def test_unsafe_results_do_not_reserve(self):
+        for worker in ("claude", "codex", "cursor"):
+            evidence = {}
+            for mode in ("denial", "failure", "stderr", "intermediate", "nonzero", "empty", "truncated"):
+                with self.subTest(worker=worker, mode=mode):
+                    self.start(worker)
+                    self.first(mode)
+                    final = self.reconcile()
+                    self.assertEqual((final["phase"], final["outcome"]), ("closed", "failure"))
+                    status = self.cli("status", 1)
+                    self.assertEqual(status["due_resumes"], [])
+                    self.assertEqual(status["resume_attempts"], [])
+                    self.assertEqual(len(self.calls()), 1)
+                    evidence[mode] = status["worker_exits"][0]
+            self.save(f"failure-{worker}", evidence)
+
+    def test_slots_block_wait_until_released(self):
+        for slots in (1, 2):
+            with self.subTest(slots=slots):
+                self.start("claude", slots=slots)
+                self.first()
+                self.reconcile()
+                occupant = self.add_worker("claude", "occupant")
+                separate = self.cli("wait", 1, "--timeout", 0)
+                self.cli("ack", 1, separate["cursor"])
+                before = len(self.calls())
+                durations = []
+                for _ in range(3):
+                    start = time.monotonic()
+                    self.assertEqual(self.cli("wait", 1, "--timeout", .25)["due_resumes"], [])
+                    durations.append(time.monotonic() - start)
+                self.assertGreaterEqual(min(durations), .23)
+                self.assertEqual(len(self.calls()) - before, 0)
+                self.claim(code=1)
+                html = self.root / "board.html"
+                self.cli("board", 1, "--html", html)
+                self.assertIn("자동 재개 슬롯 대기", html.read_text())
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(self.cli, "wait", 1, "--timeout", 3)
+                    self.cli("exited", occupant, "--turn", 1, "--code", 0)
+                    self.assertEqual(pending.result()["due_resumes"][0]["dispatch_id"], self.dispatch)
+                token = self.claim()["token"]
+                self.host(2, "--token", token)
+                self.reconcile(2)
+                self.assertEqual(len(self.calls()), before + 1)
+                self.save(f"slots-{slots}", {"wait_seconds": durations, "immediate_returns": 0,
+                                           "extra_worker_calls_while_full": 0, "worker_calls": self.calls()})
+
+    def test_action_defer_and_expiry(self):
+        self.start()
+        self.first()
+        self.reconcile()
+        self.cli("resume-same", self.dispatch, "--turn", 1, "--claim", "unapproved", code=1)
+        deferred = self.cli("resume-same", self.dispatch, "--turn", 1, "--defer", "side-effects-unconfirmed")
+        self.assertEqual(deferred["action_reason"], "side-effects-unconfirmed")
+        self.assertEqual(self.cli("wait", 1, "--timeout", .1)["due_resumes"], [])
+        self.assertEqual(self.cli("status", 1)["resume_attempts"][0]["action_reason"], deferred["action_reason"])
+        attempted = self.claim()["token"]
+        self.cli("resume-same", self.dispatch, "--turn", 1, "--release-token", attempted)
+        self.assertEqual(self.cli("status", 1)["resume_attempts"][0]["action_reason"], "host-approval-required")
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE resume_attempts SET resume_after = 0, deadline = 1")
+        expired = self.cli("status", 1)
+        self.assertEqual(expired["resume_attempts"][0]["state"], "expired")
+        self.assertEqual(expired["dispatches"][0]["phase"], "closed")
+        self.assertEqual(len(self.calls()), 1)
+        self.save("deferred-expired", expired)
+
+    def test_no_opt_in_preserves_wait_contract(self):
+        self.start(auto=False)
+        self.first()
+        self.assertEqual(self.reconcile()["phase"], "closed")
+        start = time.monotonic()
+        result = self.cli("wait", 1, "--timeout", .25)
+        elapsed = time.monotonic() - start
+        self.assertGreaterEqual(elapsed, .23)
+        self.assertEqual(set(result), {"events", "cursor"})
+        self.assertEqual(len(self.calls()), 1)
+        self.save("disabled", {"wait_seconds": elapsed, "wait": result, "calls": self.calls()})
+
+    def test_host_has_not_closed_and_questions_have_priority(self):
+        self.start("claude")
+        command, options = self.command("worker-turn", self.dispatch, "--turn", 1, "--host-approved",
+                                        "--brief-file", self.brief, mode="hold-fail")
+        with subprocess.Popen(command, **options) as running:
+            try:
+                end = time.monotonic() + 5
+                while not (self.root / "ready").exists():
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(.01)
+                question = self.cli("record", self.dispatch, "--turn", 1, "합성 질문")
+                self.cli("answer", question["id"], "합성 답변")
+                self.cli("turn-ended", self.dispatch, "--turn", 1)
+                self.cli("exited", self.dispatch, "--turn", 1, "--code", 1, "--host-evidence", code=1)
+                self.assertEqual(self.cli("wait", 1, "--timeout", .15)["due_resumes"], [])
+            finally:
+                (self.root / "release").touch()
+                running.communicate(timeout=10)
+        self.assertEqual(running.returncode, 0)
+        final = self.reconcile()
+        self.assertEqual((final["phase"], final["exit_code"]), ("waiting", 1))
+        status = self.cli("status", 1)
+        self.assertEqual(status["resume_attempts"], [])
+        self.assertEqual(status["messages"][-1]["answer"], "합성 답변")
+        self.save("answer-before-exit", status)
+        self.assertEqual(len(self.calls()), 1)
+
+
+    def test_question_follow_up_can_create_first_auto_reservation(self):
+        self.start("claude")
+        self.first()
+        question = self.cli("record", self.dispatch, "--turn", 1, "합성 질문")
+        self.assertEqual(self.reconcile()["phase"], "waiting")
+        self.cli("answer", question["id"], "합성 답변")
+        self.cli("begin", self.dispatch)
+        self.host(2, "--brief-file", self.brief, "--verify-command", "합성 검증")
+        self.assertEqual(self.reconcile(2)["phase"], "resume-pending")
+        token = self.claim(turn=2)["token"]
+        self.host(3, "--token", token)
+        self.assertEqual(self.reconcile(3)["outcome"], "incomplete")
+        self.assertEqual([call["same_session"] for call in self.calls()], [False, True, True])
+        self.save("manual-question-follow-up", self.cli("status", 1))

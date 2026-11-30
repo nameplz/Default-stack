@@ -20,6 +20,7 @@ Use one entry per user-facing journey. Follow the baseline in [verify](../SKILL.
 | 12 | [Run a Cursor Task when Claude slots are full](cursor-claude-cap.md) | `cursor-claude-cap` |
 | 13 | [v6 DB를 v7으로 이관](migration-v7.md) | `migration-v7` |
 | 14 | [Codex 동일 세션 수동 재개](resume-same.md) | `resume-same` |
+| 15 | [Run 동의에 따른 자동 재개](auto-continue.md) | `auto-continue` |
 
 ## Driving conventions
 

@@ -91,6 +91,34 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 
 `stop`, `abandon`, `takeover`가 시작 허가보다 먼저 기록되면 워커 호출은 취소된다. 허가 뒤에는 래퍼가 해당 워커를 중지하고 종료를 확인할 때까지 인수를 보류한다. 래퍼도 사라졌다면 호스트 기록으로 해당 런타임을 확인한다. 턴별 brief, 출력을 수집한 파일, 종료 기록은 DB 옆의 접근 제한 디렉터리에 있다. 공유할 증거에는 프롬프트, 원문 출력과 비밀 값을 가린다.
 
+#### 정상 미완료 턴 자동 재개
+
+활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Cursor print 워커가 지원된다. Claude와 Cursor의 자동 재개는 링크된 worktree에서 사용한다. Claude Desktop, agy, Cursor 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
+
+1. `begin`으로 첫 턴을 연다. 기존 brief를 비공개 파일에 저장한다. 호스트 실행 승인을 받은 셸에서 `worker-turn`을 시작한다. 각 승인된 검사 명령을 `--verify-command`로 전달한다.
+
+   ```sh
+   "$python" "$script" --db "$db" worker-turn "$dispatch" --turn 1 --host-approved \
+     --brief-file "$brief_file" --verify-command "$approved_check"
+   ```
+
+   Claude에는 아래 [Claude CLI 절차](#claude-worker)의 도구 허용 규칙을 항목별로 `--claude-allow-tool`로 전달한다. 거부 규칙은 `--claude-deny-tool`, 실행 설정 파일은 `--claude-settings`로 전달한다. Cursor는 아래 [Cursor print 권한 절차](#cursor-worker)를 따른다. 토큰으로 재개할 때 래퍼가 기존 검사 명령과 워커 실행 설정을 재사용한다. 질문에 답해 `begin`으로 후속 턴을 열 때도 `worker-turn`에 새 턴 번호, brief 파일, 실행 설정을 전달한다.
+
+2. `worker-reconcile "$dispatch" --turn 1`로 PID와 종료를 조정한다. 래퍼가 실제 종료 코드와 두 스트림의 EOF를 기록한다. `status`의 `worker_exits`에서 판독 결과와 증거 디렉터리를 확인한다. exit 0, 현재 세션의 정상 결과, 완료 보고·질문·권한 차단·오류가 없는 미완료 턴에 예약이 생긴다. 예약은 Task와 worktree를 보유하고 실행 슬롯을 돌려준다.
+3. `wait` 또는 `status`의 `due_resumes`를 읽는다. `ack`는 이벤트 커서만 옮긴다. 슬롯이 부족하면 `wait`는 기존 이벤트, 슬롯 해제 또는 타임아웃까지 기다린다. 코디네이터를 다시 열었으면 `status`의 예약과 호스트 기록을 먼저 확인한다.
+4. 직전 턴의 커밋, PR, 게시 결과를 신뢰할 수 있는 기록과 대조한다. 승인된 호스트 셸을 사용할 수 있고 외부 작업의 중복 위험을 확인했으면 예약의 `confirmed_head`로 시작을 취득한다. `worker-turn`은 기존 승인을 적용한 실제 호스트 셸에서 실행한다.
+
+   ```sh
+   "$python" "$script" --db "$db" resume-same "$dispatch" --turn "$from_turn" \
+     --claim "$coordinator_instance" --host-approved --confirmed-head "$checked_head" --side-effects-checked
+   "$python" "$script" --db "$db" worker-turn "$dispatch" --turn "$next_turn" \
+     --host-approved --token "$claim_token"
+   ```
+
+   외부 작업을 확인할 수 없으면 `resume-same --defer side-effects-unconfirmed`을, 호스트 승인이 없으면 `--defer host-approval-required`를 기록한다. 취득한 뒤 실제 셸 승인이 거절되면 시작 허가 전에 `--release-token "$claim_token"`으로 반환한다. 보드와 `status`에서 조치 사유를 볼 수 있다.
+
+5. `worker-reconcile "$dispatch" --turn "$next_turn"`로 새 턴을 조정한다. [수동 재개의 픽업 절차](#codex-워커의-수동-재개)와 같은 시작 토큰과 종료 확인을 적용한다. 첫 자동 시작 허가에서 1회가 차감된다. 다음 미완료는 사용자 차례로 보낸다. 시작 전 예약은 최초 예약 후 24시간에 만료된다.
+
 ### agy coordinator
 
 Use an interactive agy session started directly by the user in the main checkout of the target repository.

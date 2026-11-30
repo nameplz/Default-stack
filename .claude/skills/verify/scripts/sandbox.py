@@ -51,12 +51,12 @@ class Sandbox:
     def save(self, name, value):
         (self.evidence / name).write_text(json.dumps(value, indent=2) + "\n")
 
-    def command(self, *args, cwd=None, allowed=(0,), while_running=None):
+    def command(self, *args, cwd=None, allowed=(0,), while_running=None, timeout=30):
         argv = list(map(str, args))
         cwd = cwd or self.repo
         if while_running is None:
             result = subprocess.run(argv, cwd=cwd, env=self.env, capture_output=True,
-                                    text=True, timeout=30)
+                                    text=True, timeout=timeout)
             self.log_command(result, cwd)
         else:
             with subprocess.Popen(argv, cwd=cwd, env=self.env, stdout=subprocess.PIPE,
@@ -893,6 +893,20 @@ def resume_same(box, run):
             "case_evidence_written": any(box.evidence.glob("test_*.json"))}
 
 
+def auto_continue(box, run):
+    tests = SCRIPT.parent / "tests"
+    box.env["VERIFY_TEAM_UP_AUTO_EVIDENCE"] = str(box.evidence)
+    result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_auto.py",
+                         allowed=(0, 1), timeout=120)
+    evidence = {
+        "normal-claude", "normal-codex", "normal-cursor", "failure-claude", "failure-codex",
+        "failure-cursor", "slots-1", "slots-2", "deferred-expired", "disabled", "answer-before-exit",
+        "manual-question-follow-up",
+    }
+    return {"auto_continue_cli_cases_passed": result.returncode == 0,
+            "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}
+
+
 JOURNEYS = {
     "lifecycle": (lifecycle, 1),
     "questions": (questions, 1),
@@ -907,6 +921,7 @@ JOURNEYS = {
     "migration-v6": (migrate_v6, 1),
     "migration-v7": (migrate_v7, 1),
     "resume-same": (resume_same, 1),
+    "auto-continue": (auto_continue, 1),
     "cursor-claude-cap": (cursor_claude_cap, 4),
 }
 
