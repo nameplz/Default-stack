@@ -9,7 +9,7 @@ import tokenize
 
 
 TESTS = "plugin/skills/team-up/scripts/tests"
-MANIFESTS = ("plugin/plugin.json", "plugin/.claude-plugin/plugin.json")
+MANIFESTS = ("plugin/plugin.json", "plugin/.claude-plugin/plugin.json", "plugin/.cursor-plugin/plugin.json")
 BASE_REFS = ("origin/main", "main")
 DIRECTIVE = re.compile(r"#\s*(noqa|type:|pragma|pylint:|fmt:|SPDX-License-Identifier)")
 LINK = re.compile(r"\]\(([^)\s]+)\)")
@@ -124,7 +124,7 @@ def check_manifests(base):
     values = {name: (manifest(name)["name"], manifest(name)["version"]) for name in MANIFESTS}
     if len(set(values.values())) > 1:
         listed = ", ".join(f"{name}={value[0]}@{value[1]}" for name, value in values.items())
-        return [f"plugin manifests disagree ({listed}); set the same name and version in both"]
+        return [f"plugin manifests disagree ({listed}); set the same name and version in all of them"]
     return []
 
 
@@ -140,7 +140,7 @@ def check_version_bump(base):
         return []
     return [f"{len(changed)} file(s) under plugin/ changed since {base[:7]} (first: {changed[0]}) "
             f"but the plugin version is still {new}; bump \"version\" above {old} in "
-            f"{' and '.join(MANIFESTS)} so existing installs receive the change"]
+            f"{', '.join(MANIFESTS)} so existing installs receive the change"]
 
 
 def check_plugin_links(base):

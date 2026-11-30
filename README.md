@@ -1,6 +1,6 @@
 # Default-stack
 
-Skills for Claude Code, Codex, and Antigravity (agy): shape a vague idea in casual chat, then set repositories up so checks, not instructions, hold agents to the work and changes merge themselves once `verify` passes.
+Skills for Claude Code, Codex, Cursor, and Antigravity (agy): shape a vague idea in casual chat, then set repositories up so checks, not instructions, hold agents to the work and changes merge themselves once `verify` passes.
 
 ```
 coffee-chat
@@ -20,7 +20,7 @@ Every skill runs only when you invoke it. Docs go to existing project docs when 
 
 ## Install
 
-`apply-stack`, `ship-it`, `formal`, and `explore` read skills from pstack. Install it first: in Claude Code from [cursor/plugins](https://github.com/cursor/plugins/tree/main/pstack) (`/plugin marketplace add cursor/plugins`, then `/plugin install pstack@cursor-plugins`), in Codex and agy from the port [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude).
+`apply-stack`, `ship-it`, `formal`, and `explore` read skills from pstack. Install it first: in Claude Code from [cursor/plugins](https://github.com/cursor/plugins/tree/main/pstack) (`/plugin marketplace add cursor/plugins`, then `/plugin install pstack@cursor-plugins`), in Codex and agy from the port [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude). Cursor installs pstack and `cursor-team-kit` from the Cursor Marketplace, with no link step.
 
 Optional: pstack is a Cursor plugin, and some skills its workflows use come from the `cursor-team-kit` plugin instead. They are not bundled for other harnesses. Everything still works without them. To add them, link them from [cursor/plugins](https://github.com/cursor/plugins): Claude Code uses `deslop`, `control-ui`, and `control-cli`, and Codex and agy use `control-ui` and `control-cli`. The commands use the Claude Code marketplace copy if it exists, otherwise a clone at `~/.cursor-plugins`. Run them once; the Claude Code copy updates with `claude plugin marketplace update`, the clone with `git -C ~/.cursor-plugins pull`.
 
@@ -64,6 +64,23 @@ codex plugin add default-stack@default-stack
 
 Invoke by mentioning the skill with `$` (registered as `default-stack:coffee-chat`; list with `/skills`).
 
+Cursor on a Teams or Enterprise plan: an admin adds `https://github.com/nameplz/Default-stack` under **Dashboard > Plugins & MCPs > Team Marketplaces > Add Marketplace > Import from Repo**, then members install `default-stack` from **Customize**.
+
+Cursor, as a local plugin from a checkout of this repository (copy it; a symlink does not load), then run **Developer: Reload Window**:
+
+```sh
+mkdir -p ~/.cursor/plugins/local
+cp -R plugin ~/.cursor/plugins/local/default-stack
+```
+
+Cursor CLI, from a checkout of this repository:
+
+```
+agent --plugin-dir ./plugin
+```
+
+Invoke with `/coffee-chat`.
+
 Antigravity (agy), from a checkout of this repository:
 
 ```
@@ -87,6 +104,15 @@ Codex:
 codex plugin marketplace upgrade default-stack
 codex plugin add default-stack@default-stack
 ```
+
+Cursor local plugin: pull this repository, replace the copy, then run **Developer: Reload Window**:
+
+```sh
+rm -rf ~/.cursor/plugins/local/default-stack
+cp -R plugin ~/.cursor/plugins/local/default-stack
+```
+
+Cursor CLI: pull this repository.
 
 agy: pull this repository, then rerun `agy plugin install ./plugin`.
 

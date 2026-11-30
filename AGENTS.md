@@ -3,7 +3,7 @@
 - Run `scripts/verify` before calling a change done. CI runs the same command.
 - Deliver through a pull request with the `ship-it` skill. Never push to `main`.
 - For team-up behavior changes, also drive the journeys in the verification skill at `.claude/skills/verify/` (linked from `.agents/skills/verify`).
-- Repeated corrections: when the user corrects you, check your saved feedback (memory in Claude Code; `~/.codex/corrections.md` in Codex, `~/.gemini/corrections.md` in agy, appending `date | repo | correction`). If the same correction is already there, say it is a repeat and suggest pstack `correct`. Run it only after the user agrees.
+- Repeated corrections: when the user corrects you, check your saved feedback (memory in Claude Code; `~/.codex/corrections.md` in Codex, `~/.cursor/corrections.md` in Cursor, `~/.gemini/corrections.md` in agy, appending `date | repo | correction`). If the same correction is already there, say it is a repeat and suggest pstack `correct`. Run it only after the user agrees.
 
 | Rule | Enforced by | Past mistake it catches |
 | --- | --- | --- |
