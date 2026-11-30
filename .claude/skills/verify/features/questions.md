@@ -24,4 +24,5 @@ Run `"$helper" drive "$sandbox" questions` after launch and doctor.
 ## Gotchas
 
 - This recipe covers `record` and next-turn resume. The guide's blocking `ask` path waits inside the same turn and needs a separate drive.
+- Before `answer`, `board` lists the Task under 내 차례. After `answer` and before `begin`, `board`, `board --json`, and `board --html` list that open Dispatch under 진행 중.
 - The saved session ID in this recipe proves the CLI's session continuity. Live host resume remains a separate check.

@@ -4,7 +4,8 @@ The coordinator reads a grouped, read-only view of a Run. An active PR fix turn 
 
 ## Sub-features
 
-- Read the same Task groups from `board <run>` and `board <run> --json`.
+- Read the same Task groups from `board <run>`, `board <run> --json`, and `board <run> --html`.
+- Keep an unanswered question in 내 차례. After `answer` and before the next `begin`, list that waiting Dispatch in 진행 중.
 - See a ready Task marked queued and a blocked Task show its prerequisite.
 - Use the HTML header and a reservation probe to verify slot occupancy during a fix turn.
 

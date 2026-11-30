@@ -190,7 +190,7 @@ class TeamUpTest(unittest.TestCase):
 
     def make_legacy_agy(self, task):
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
             db.execute("UPDATE tasks SET worker = 'agy' WHERE id = ?", (task,))
 
     def assert_legacy_execution_rejected(self, *args, error="worker 'agy' is not supported for new work"):
@@ -500,7 +500,7 @@ class TeamUpTest(unittest.TestCase):
     def test_only_init_creates_or_changes_journal(self):
         self.invoke("run-create", "--goal", "Run", "--slots", 1, expected=1)
         self.assertFalse(self.db.exists())
-        self.assertEqual(self.invoke("init")["schema_version"], 7)
+        self.assertEqual(self.invoke("init")["schema_version"], 8)
         with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
@@ -689,7 +689,7 @@ class TeamUpTest(unittest.TestCase):
     def assert_init_upgrades_legacy_db(self, version):
         self.create_legacy_db(version)
         denied = self.invoke("status", 7, expected=1)
-        self.assertIn("run init with --db pointing", denied.stderr)
+        self.assertIn("v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.", denied.stderr)
         with closing(sqlite3.connect(self.db)) as db:
             original_rows = [line for line in db.iterdump() if line.startswith("INSERT INTO ")]
         upgraded_rows = []
@@ -700,7 +700,7 @@ class TeamUpTest(unittest.TestCase):
                 line = line[:-2] + ",NULL,NULL,NULL,NULL,NULL);"
             upgraded_rows.append(line)
 
-        self.assertEqual(self.invoke("init")["schema_version"], 7)
+        self.assertEqual(self.invoke("init")["schema_version"], 8)
         status = self.invoke("status", 7)
         self.assertEqual(status["run"]["claude_slots"], 2)
         self.assertEqual(status["run"]["notes_version"], int(version == 5))
@@ -710,7 +710,7 @@ class TeamUpTest(unittest.TestCase):
         for field in ("progress_text", "progress_step", "progress_total", "progress_at"):
             self.assertIsNone(status["dispatches"][0][field])
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertIn("tasks_run", [row[1] for row in db.execute("PRAGMA index_list(tasks)")])
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
@@ -727,7 +727,7 @@ class TeamUpTest(unittest.TestCase):
             expected=2,
         )
         self.assertIn("invalid choice: 'agy'", result.stderr)
-        self.assertEqual(self.invoke("init")["schema_version"], 7)
+        self.assertEqual(self.invoke("init")["schema_version"], 8)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
         self.assertEqual(self.invoke("note", 7, "Use the existing checklist")["notes_version"],
@@ -943,7 +943,7 @@ class TeamUpTest(unittest.TestCase):
         self.create_legacy_db(3)
         result = self.invoke("status", 7, expected=1)
         self.assertIn("schema version 3", result.stderr)
-        self.assertIn("run init", result.stderr)
+        self.assertIn("v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.", result.stderr)
         self.assertIn(str(self.db), result.stderr)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
@@ -1706,6 +1706,58 @@ class TeamUpTest(unittest.TestCase):
         second = self.invoke("wait", run, "--timeout", 0)
         self.assertEqual([event["id"] for event in second["events"]], [last_event - 1])
         self.assertEqual(second["cursor"], last_event)
+
+    def test_status_on_v3_through_v7_asks_for_init_on_the_same_file(self):
+        guidance = "v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다."
+        for version in (3, 4, 5, 6, 7):
+            with self.subTest(version=version):
+                self.db.unlink(missing_ok=True)
+                self.create_legacy_db(version)
+                result = self.invoke("status", 7, expected=1)
+                self.assertIn(f"schema version {version}", result.stderr)
+                self.assertIn(str(self.db), result.stderr)
+                self.assertIn(guidance, result.stderr)
+                self.assertNotIn("new --db path", result.stderr)
+                with closing(sqlite3.connect(self.db)) as db:
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
+
+    def test_answered_waiting_dispatch_is_in_progress_on_every_board(self):
+        run = self.run_create()
+        task = self.task(run, "Ask which file")
+        dispatch, turn = self.start(run, task)
+        question = self.invoke("record", dispatch, "--turn", turn, "Which file?")
+        waiting = self.exit_worker(dispatch, turn)
+        self.assertEqual((waiting["phase"], waiting["exit_code"]), ("waiting", 0))
+
+        def groups_for(task_id, payload):
+            return {group["key"]: card for group in payload["groups"] for card in group["tasks"]
+                    if card["task_id"] == task_id}
+
+        pending = groups_for(task, self.invoke("board", run, "--json"))
+        self.assertEqual(set(pending), {"needs_user"})
+        self.assertEqual(pending["needs_user"]["fact"], "Which file?")
+
+        self.invoke("answer", question["id"], "README.md")
+        answered = groups_for(task, self.invoke("board", run, "--json"))
+        self.assertEqual(set(answered), {"in_progress"})
+        self.assertEqual(answered["in_progress"]["phase"], "waiting")
+        self.assertRegex(answered["in_progress"]["fact"], r"^\d+(초|분|시간)")
+        self.assertNotIn("질문 답변 전달 대기", answered["in_progress"]["fact"])
+
+        text = subprocess.run([*self.command, "board", str(run)], cwd=self.cwd,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("진행 중 (1)", text.stdout)
+        self.assertNotIn("내 차례", text.stdout)
+        self.assertNotIn("질문 답변 전달 대기", text.stdout)
+
+        path = self.db.parent / "board.html"
+        self.invoke("board", run, "--html", path)
+        html = path.read_text(encoding="utf-8")
+        self.assertIn('<h2>내 차례 <span class="count">0</span></h2>', html)
+        self.assertIn('<h2>진행 중 <span class="count">1</span></h2>', html)
+        self.assertNotIn("Which file?", html)
+        self.assertNotIn("질문 답변 전달 대기", html)
 
 
 if __name__ == "__main__":

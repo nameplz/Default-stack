@@ -1,0 +1,49 @@
+{
+  "started_at_utc": "2026-11-30T12:45:41.782Z",
+  "observed_at_utc": "2026-11-30T12:45:45.530Z",
+  "exit_code": 0,
+  "version": "2.1.332",
+  "records": [
+    {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "SESSION"
+    },
+    {
+      "type": "rate_limit_event",
+      "rate_limit_info": {
+        "status": "allowed",
+        "resetsAt": 1796056200,
+        "rateLimitType": "five_hour",
+        "overageStatus": "rejected",
+        "overageDisabledReason": "out_of_credits",
+        "isUsingOverage": false,
+        "unifiedWindows": {
+          "five_hour": {
+            "utilization": 0.29,
+            "resetsAt": 1796056200,
+            "status": "allowed"
+          },
+          "seven_day": {
+            "utilization": 0.04,
+            "resetsAt": 1796630400,
+            "status": "allowed"
+          }
+        }
+      },
+      "session_id": "SESSION"
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "api_error_status": null,
+      "terminal_reason": "completed",
+      "stop_reason": "end_turn",
+      "permission_denials": [],
+      "result": "",
+      "session_id": "SESSION"
+    }
+  ],
+  "auth": "구독 추정"
+}

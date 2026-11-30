@@ -3,8 +3,10 @@
 
 import argparse
 from contextlib import closing
+from dataclasses import asdict
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -69,10 +71,12 @@ try:
     from team_up_host import (
         ADAPTERS, check_worker_session, host_terminal, normal_exit, worker_command, worker_context,
     )
+    from team_up_limits import classify_usage_exit, identify_usage
     from team_up_resume import (
-        AUTO_ACTIONS, InvalidResume, active_attempt, attempt_for_turn, cancel_resume, check_placement, check_token,
-        due_resumes, exit_report, expire_resumes, expired_resumes, fail_unstarted_resume, placement_tag,
-        reserve_auto, reserve_or_claim, resume_status, slots_available, validate_reservation, worker_exit_status,
+        AUTO_ACTIONS, InvalidResume, ReservationDeferred, active_attempt, attempt_for_turn, cancel_resume,
+        check_placement, check_token, due_resumes, exit_report, expire_resumes, expired_resumes, fail_unstarted_resume,
+        placement_tag, reserve_auto, reserve_or_claim, reserve_usage, resume_status, slots_available,
+        validate_reservation, worker_exit_status,
     )
 finally:
     sys.dont_write_bytecode = previous_dont_write_bytecode
@@ -377,7 +381,9 @@ def resume_same(db, args):
         try:
             return reserve_or_claim(db, dispatch, args, args.db_path)
         except InvalidResume as exc:
-            fail_unstarted_resume(db, dispatch)
+            fail_unstarted_resume(db, dispatch, exc.reason)
+            invalid = exc
+        except ReservationDeferred as exc:
             invalid = exc
     raise invalid
 
@@ -394,15 +400,20 @@ def authorize_resume(db, args, path, dispatch, worker):
     binary, _, context_tag = worker_context(worker, dispatch, options)
     if context_tag != host["context_tag"]:
         raise InvalidResume("the host execution context changed before authorization")
+    identity = identify_usage(worker, dispatch, previous, options)
+    if attempt["trigger"] == "usage-limit" and (identity is None or asdict(identity) != host.get("usage_identity")):
+        raise InvalidResume("the usage account or model changed before authorization", "usage-context-changed")
     command = worker_command(worker, binary, dispatch, args.db_path.parent, Path(repository_common_dir(db)),
                              attempt["session"], options)
+    if attempt["trigger"] == "usage-limit" and time.time() >= attempt["deadline"]:
+        raise InvalidResume("the usage-limit reservation expired", "resume-window-expired")
     begun = open_turn(db, dispatch)
     prepared = resume_brief(begun, args.db_path, Path(__file__).resolve(), sys.executable, checks)
     save_json(path, "brief.json", prepared)
     db.execute("""UPDATE resume_attempts SET state = 'authorized', authorized_at = ?
                WHERE dispatch_id = ? AND from_turn = ?""", (timestamp(), args.dispatch, attempt["from_turn"]))
     dispatch_event(db, begun, "resume-authorized", from_turn=attempt["from_turn"])
-    return command, prepared["prompt"], checks, context_tag, options
+    return command, prepared["prompt"], checks, context_tag, options, identity
 
 
 def worker_turn(db, args):
@@ -429,9 +440,13 @@ def worker_turn(db, args):
                 if args.brief_file or args.verify_command:
                     raise StateError("resumed turns use the authorized brief and verification commands")
                 try:
-                    command, prompt, checks, context_tag, options = authorize_resume(db, args, path, dispatch, worker)
+                    command, prompt, checks, context_tag, options, identity = authorize_resume(
+                        db, args, path, dispatch, worker
+                    )
                 except InvalidResume as exc:
-                    fail_unstarted_resume(db, dispatch)
+                    fail_unstarted_resume(db, dispatch, exc.reason)
+                    invalid = exc
+                except ReservationDeferred as exc:
                     invalid = exc
             else:
                 current_turn(db, args)
@@ -451,10 +466,17 @@ def worker_turn(db, args):
                 command = worker_command(worker, binary, dispatch, args.db_path.parent, Path(repository_common_dir(db)),
                                          session, options)
                 prompt, checks = args.brief_file.read_text(encoding="utf-8"), args.verify_command
+                identity = identify_usage(worker, dispatch, path, options)
             if invalid is None:
-                save_json(path, "host.json", {"context_tag": context_tag, "checks": checks,
-                                              "placement_tag": placement_tag(dispatch), "worker": worker,
-                                              "options": options})
+                host = {"context_tag": context_tag, "checks": checks, "placement_tag": placement_tag(dispatch),
+                        "worker": worker, "options": options}
+                if identity:
+                    host["usage_identity"] = asdict(identity)
+                if worker == "codex":
+                    host["timezone"] = os.environ.get("TZ") or str(Path("/etc/localtime").resolve()).partition(
+                        "/zoneinfo/"
+                    )[2]
+                save_json(path, "host.json", host)
         if invalid is not None:
             raise invalid
         run_worker(path, command, host_cwd(dispatch, args.db_path.parent), prompt, args.db_path,
@@ -494,6 +516,10 @@ def host_exit_report(path, code, worker):
             "placement_tag": host["placement_tag"], "evidence_dir": str(path)}
 
 
+def same_host_exit(saved, report):
+    return {key: value for key, value in saved.items() if key != "usage_limit"} == report
+
+
 def worker_reconcile(db, args):
     path = turn_directory(args.db_path, args.dispatch, args.turn)
     if not path.is_dir():
@@ -530,9 +556,19 @@ def worker_reconcile(db, args):
             elif observed and dispatch["phase"] == "running":
                 return exited(db, SimpleNamespace(dispatch=args.dispatch, turn=args.turn, code=127, start_failed=True,
                                stopped=False, host_evidence=False, token=None, db_path=args.db_path))
-        elif idle and attempt and attempt["state"] in ("authorized", "started"):
-            db.execute("""UPDATE resume_attempts SET action_reason = 'runtime-unconfirmed'
-                       WHERE dispatch_id = ? AND from_turn = ?""", (dispatch["id"], attempt["from_turn"]))
+        elif idle and dispatch["phase"] in ("running", "turn-ended"):
+            reason = "runtime-unconfirmed"
+            if attempt and attempt["state"] in ("authorized", "started"):
+                db.execute("""UPDATE resume_attempts SET action_reason = ?
+                           WHERE dispatch_id = ? AND from_turn = ?""",
+                           (reason, dispatch["id"], attempt["from_turn"]))
+            if not db.execute(
+                """SELECT 1 FROM events WHERE run_id = ? AND dispatch_id = ? AND kind = ?
+                   AND json_extract(data, '$.turn') = ? LIMIT 1""",
+                (dispatch["run_id"], dispatch["id"], reason, args.turn),
+            ).fetchone():
+                dispatch_event(db, dispatch, reason, action_reason=reason)
+            return {**brief(db, args.dispatch), "action_reason": reason}
         return brief(db, args.dispatch)
 
 
@@ -633,6 +669,24 @@ def outcome_after_exit(dispatch):
     return "incomplete"
 
 
+def confirm_stopped_runtime(db, dispatch, attempt, path):
+    private_directory(path)
+    with host_lock(path) as idle:
+        runtime = read_json(path, "runtime.json")
+        if not idle or not runtime or (path / "exit.json").exists():
+            raise StateError("wait for confirmed host exit and both output streams to close")
+        pid = runtime["pid"]
+        if type(pid) is not int or pid <= 0:
+            raise StateError("the worker host journal has an invalid PID")
+        for probe in (os.kill, os.killpg):
+            try:
+                probe(pid, 0)
+            except ProcessLookupError:
+                continue
+            raise StateError("the recorded worker PID or process group still exists")
+        reconcile_start(db, dispatch, attempt, runtime)
+
+
 def exited(db, args):
     dispatch = dispatch_row(db, args.dispatch)
     worker = task_row(db, dispatch["task_id"])["worker"]
@@ -640,7 +694,8 @@ def exited(db, args):
         if (args.host_evidence and not args.start_failed and run_row(db, dispatch["run_id"])["auto_continue"]
                 and (saved := exit_report(db, args.dispatch, args.turn)) is not None):
             check_token(attempt_for_turn(db, args.dispatch, args.turn), args.token)
-            if saved == host_exit_report(turn_directory(args.db_path, args.dispatch, args.turn), args.code, worker):
+            if same_host_exit(saved, host_exit_report(turn_directory(args.db_path, args.dispatch, args.turn),
+                                                     args.code, worker)):
                 return brief(db, args.dispatch)
         current_turn(db, args)
     attempt = attempt_for_turn(db, args.dispatch, args.turn)
@@ -653,7 +708,7 @@ def exited(db, args):
             raise StateError("use the confirmed host exit for a worker process that started")
         report = host_exit_report(path, args.code, worker)
         if saved is not None:
-            if saved != report:
+            if not same_host_exit(saved, report):
                 raise StateError("the turn already has a different recorded worker exit")
             if dispatch["phase"] != "waiting" or not args.stopped:
                 return brief(db, args.dispatch)
@@ -664,7 +719,12 @@ def exited(db, args):
     elif saved is not None or attempt is not None or (path / "launching.json").exists() and not (
         args.start_failed and (read_json(path, "exit.json") or {}).get("created") is False
     ):
-        raise StateError("this worker turn requires the structured host exit report")
+        if saved is not None or not args.stopped or not (dispatch["stop_requested"] or dispatch["taken_over"]):
+            raise StateError("this worker turn requires the structured host exit report")
+        if dispatch["phase"] != "closed":
+            if not path.is_dir():
+                raise StateError("the stopped worker turn has no host journal")
+            confirm_stopped_runtime(db, dispatch, attempt, path)
     if dispatch["phase"] == "closed":
         if dispatch["exit_code"] == args.code:
             return brief(db, args.dispatch)
@@ -703,9 +763,6 @@ def exited(db, args):
     now = timestamp()
     db.execute("UPDATE dispatches SET phase = ?, outcome = ?, exited_at = ?, exit_code = ? WHERE id = ?",
                (phase, outcome, now, args.code, args.dispatch))
-    if report and saved is None:
-        db.execute("INSERT INTO codex_turn_exits VALUES (?, ?, ?)",
-                   (args.dispatch, args.turn, json.dumps(report)))
     if attempt is not None:
         db.execute("""UPDATE resume_attempts SET state = 'exited', exited_at = ?, action_reason = NULL
                    WHERE dispatch_id = ? AND from_turn = ?""", (now, args.dispatch, attempt["from_turn"]))
@@ -722,6 +779,20 @@ def exited(db, args):
         report, worker, dispatch["session"]
     ):
         reserve_auto(db, dispatch, report)
+    if report and saved is None:
+        host = read_json(path, "host.json")
+        classification = classify_usage_exit(path, worker, report, host.get("timezone"))
+        report["usage_limit"] = classification
+        if classification["kind"] in ("usage-limit-candidate", "action-required"):
+            if outcome == "failure" and not pending_questions and not dispatch["evidence"]:
+                reason = reserve_usage(db, dispatch, worker, report, host.get("usage_identity"), args.db_path)
+                if reason:
+                    classification["action_reason"] = reason
+                    dispatch_event(db, dispatch, "usage-limit-action", reason=reason)
+            else:
+                classification["action_reason"] = classification.get("action_reason", "turn-has-prior-action")
+        db.execute("INSERT INTO codex_turn_exits VALUES (?, ?, ?)",
+                   (args.dispatch, args.turn, json.dumps(report)))
     return brief(db, args.dispatch)
 
 
@@ -921,6 +992,7 @@ def wait(db, args):
     deadline = time.monotonic() + args.timeout
     next_sync = time.monotonic()
     kinds = WAKE_EVENTS + PR_INFO_EVENTS
+    slot_exit = "kind = 'exited' AND json_extract(data, '$.phase') = 'closed'"
     while True:
         if args.sync_prs is not None and time.monotonic() >= next_sync:
             try:
@@ -938,10 +1010,15 @@ def wait(db, args):
                 AND kind IN ({', '.join('?' for _ in WAKE_EVENTS)}) LIMIT 1""",
                 (args.run, cursor, *WAKE_EVENTS),
             ).fetchone()
-            if not expired and (wake or due or time.monotonic() >= deadline):
+            released = run["auto_continue"] and not wake and slots_available(db, run) and db.execute(
+                f"SELECT 1 FROM events WHERE run_id = ? AND id > ? AND {slot_exit} LIMIT 1",
+                (args.run, cursor),
+            ).fetchone()
+            if not expired and (wake or released or due or time.monotonic() >= deadline):
+                include_slot_exit = f"OR ({slot_exit})" if released else ""
                 events = [decode(row, "data") for row in db.execute(
                     f"""SELECT * FROM events WHERE run_id = ? AND id > ?
-                    AND kind IN ({', '.join('?' for _ in kinds)}) ORDER BY id LIMIT 101""",
+                    AND (kind IN ({', '.join('?' for _ in kinds)}) {include_slot_exit}) ORDER BY id LIMIT 101""",
                     (args.run, cursor, *kinds),
                 )]
                 if len(events) > 100:

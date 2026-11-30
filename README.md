@@ -128,7 +128,7 @@ What you see and control:
 
 | Command | Does |
 |---|---|
-| `board <run>` | Tasks grouped as 내 차례, 진행 중, 검토 대기, 머지 중, 막힘, 완료, with worker progress, worktree diff stats, and stalls after 30 minutes. `--json` for data |
+| `board <run>` | Tasks grouped as 내 차례, 진행 중, 검토 대기, 머지 중, 막힘, 완료, with worker progress, worktree diff stats, and stalls after 30 minutes. An unanswered question stays in 내 차례. After the answer is saved, and before the next `begin`, that waiting Dispatch stays in 진행 중. `--json` and `--html` use the same groups |
 | `board <run> --html [PATH] [--watch N]` | A self-contained HTML board that refreshes itself. With `--watch`, it rewrites the page every N seconds without the coordinator and leaves a final page when the Run finishes |
 | `progress <dispatch> --turn N [--step k/n] <text>` | A worker reports its plan step. The board updates; the coordinator is not woken |
 | Run notes | Shared notes scoped to one Run, passed to each worker's next turn |
@@ -136,7 +136,13 @@ What you see and control:
 
 Fix turns occupy a worker slot, like first turns.
 
-Run state uses schema v6. Run `init` to upgrade a v3, v4, or v5 DB in place. Pass the same `--db` if you use a custom path. Other commands on a v3, v4, or v5 DB ask for `init` first. For v2 and older, use a new `--db` path and keep the old DB for its Run history.
+Same-session resume stays manual until you opt in. On an active Codex CLI coordinator, create the Run with `run-create --auto-continue` when you agree. The flag is off by default. It resumes one normal incomplete turn, and the next one waits for you. Supported workers are Codex `exec`, Claude CLI `stream-json`, and Cursor print. Claude and Cursor automatic resume use a linked worktree. Claude Desktop, agy, and Cursor coordinators keep their existing follow-up steps. When you ask, the active Codex CLI coordinator resumes the Codex session with `resume-same`. The steps are in [manual resume](plugin/references/team-up.md#codex-워커의-수동-재개) and [automatic resume](plugin/references/team-up.md#정상-미완료-턴-자동-재개).
+
+Usage-limit resume reserves a worker only for a confirmed limit, and only on a Run created with `--auto-continue`. No worker has that automatic reservation enabled. The limits are in [worker usage limits](plugin/references/team-up.md#워커-사용-한도).
+
+자동 재개 Run에서 일반 stderr 경고가 있어도 성공한 미완료 턴은 예약할 수 있다. 다른 Dispatch가 끝나 Run 슬롯이 비면 `wait`가 반환한다. 시작 허가 전에 예약이 만료되거나 실패한 Codex 턴은 `resume-same`으로 다시 예약할 수 있다. 호스트 래퍼가 끊겼다면 기록된 프로세스가 사라졌음을 확인한 뒤 `exited --stopped`로 턴을 닫을 수 있다. [재개와 종료 복구 절차](plugin/references/team-up.md#codex-워커의-수동-재개)
+
+Run state uses schema v8. Run `init` once on the existing absolute path to migrate a v3, v4, v5, v6, or v7 DB. Pass the same `--db` if you use a custom path. Other commands on one of those DBs stop and print ``v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.`` Before the switch, confirm a running v6 worker has exited with the previous CLI and reconcile its state. Back up the SQLite files, then switch the coordinator and worker CLIs together. To go back, use that backup with the previous CLI. For a v2 or older DB, keep it for Run history and run `init` on a new absolute path.
 
 ## Development
 

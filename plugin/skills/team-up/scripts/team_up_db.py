@@ -8,14 +8,14 @@ import sqlite3
 import subprocess
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFAULT_CLAUDE_SLOTS = 2
 RUN_NOTES_LIMIT = 4096
 RUN_NOTES_TRUNCATED = b"\n[Run notes truncated]"
 PROGRESS_TEXT_LIMIT = 200
 STALL_SECONDS = 1800
 ACTIVE_WORKERS = ("claude", "codex", "cursor")
-WAKE_EVENTS = ("question", "done", "pr-checks-failed", "pr-conflict")
+WAKE_EVENTS = ("question", "done", "pr-checks-failed", "pr-conflict", "usage-limit-action")
 TASKS_SCHEMA = """CREATE TABLE {} (
     id INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES runs(id),
@@ -197,6 +197,22 @@ CREATE UNIQUE INDEX one_active_resume ON resume_attempts(dispatch_id)
 WHERE state IN ('pending', 'claimed', 'authorized', 'started');
 CREATE INDEX resume_due ON resume_attempts(resume_after) WHERE state = 'pending';
 """
+V8_SCHEMA = """
+CREATE TABLE usage_limit_reservations (
+    dispatch_id INTEGER NOT NULL,
+    from_turn INTEGER NOT NULL,
+    account_key TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    version TEXT NOT NULL,
+    signal TEXT NOT NULL,
+    windows TEXT NOT NULL,
+    PRIMARY KEY (dispatch_id, from_turn),
+    FOREIGN KEY (dispatch_id, from_turn) REFERENCES resume_attempts(dispatch_id, from_turn)
+);
+CREATE INDEX usage_limit_account ON usage_limit_reservations(account_key);
+"""
 
 
 class StateError(Exception):
@@ -293,7 +309,7 @@ def initialize(db, repo_common_dir):
                     if statement.strip():
                         db.execute(statement)
                 db.execute("INSERT INTO repository(id, common_dir) VALUES (1, ?)", (str(repo_common_dir),))
-            elif version not in (3, 4, 5, 6, SCHEMA_VERSION):
+            elif version not in (3, 4, 5, 6, 7, SCHEMA_VERSION):
                 raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
                                  "keep the existing DB and run init with a new --db path")
             elif repository_common_dir(db) != str(repo_common_dir):
@@ -312,9 +328,10 @@ def initialize(db, repo_common_dir):
                         db.execute(statement)
             if version < 6:
                 db.execute(f"ALTER TABLE runs ADD COLUMN {CLAUDE_SLOTS_COLUMN}")
-            if version:
+            if 0 < version < 7:
                 rebuild_dispatches(db)
-            for statement in V7_SCHEMA.split(";"):
+            schemas = V7_SCHEMA + V8_SCHEMA if version < 7 else V8_SCHEMA
+            for statement in schemas.split(";"):
                 if statement.strip():
                     db.execute(statement)
             violation = db.execute("PRAGMA foreign_key_check").fetchone()
@@ -346,9 +363,9 @@ def connect(path, repo_common_dir=None):
                     raise StateError("could not enable SQLite WAL mode")
         else:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version in (3, 4, 5, 6):
-                raise StateError(f"database schema version {version} at {path}; run init with --db pointing "
-                                 "to this file to upgrade")
+            if version in (3, 4, 5, 6, 7):
+                raise StateError(f"database schema version {version} at {path}; "
+                                 "v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.")
             if version != SCHEMA_VERSION:
                 raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
                                  "keep the existing DB and run init with a new --db path")
@@ -438,6 +455,22 @@ def occupied_slots(db, run_id, worker=None):
         WHERE t.run_id = ? AND d.phase NOT IN ('closed', 'resume-pending') AND (? IS NULL OR t.worker = ?)""",
         (run_id, worker, worker),
     ).fetchone()[0]
+
+
+ACCOUNT_BUSY = """
+    EXISTS (SELECT 1 FROM usage_limit_reservations other
+    JOIN resume_attempts held USING (dispatch_id, from_turn)
+    WHERE other.account_key = u.account_key AND other.dispatch_id != u.dispatch_id
+    AND (held.state IN ('authorized', 'started') OR (held.state = 'claimed' AND held.deadline > ?)))
+"""
+
+
+def usage_account_busy(db, dispatch_id, from_turn, now):
+    return db.execute(
+        f"""SELECT 1 FROM usage_limit_reservations u WHERE u.dispatch_id = ? AND u.from_turn = ?
+        AND {ACCOUNT_BUSY}""",
+        (dispatch_id, from_turn, now),
+    ).fetchone() is not None
 
 
 def worktrees(db, *, primary=False):

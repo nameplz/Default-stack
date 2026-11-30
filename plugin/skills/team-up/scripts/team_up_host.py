@@ -8,6 +8,7 @@ import uuid
 
 from team_up_codex import check_session, codex_command, host_context, host_cwd, read_terminal
 from team_up_db import StateError
+from team_up_limits import CLAUDE_LIMIT, CODEX_LIMIT, CURSOR_LIMIT, action_required
 
 
 ADAPTERS = {
@@ -19,6 +20,8 @@ SUCCESS = {"codex": "turn.completed", "claude": "result.success", "cursor": "res
 STDERR_DENIAL = re.compile(
     r"^(?:error:\s*)?(?:permission denied|approval (?:required|denied)|user rejected)", re.I,
 )
+STDERR_FAILURE = re.compile(r"^(?:error|fatal|ActionRequiredError)\s*:", re.I)
+STDERR_LIMIT = {"codex": CODEX_LIMIT, "claude": CLAUDE_LIMIT, "cursor": CURSOR_LIMIT}
 
 
 def worker_context(worker, dispatch, options):
@@ -166,7 +169,10 @@ def host_terminal(path, worker, strict):
                 diagnostic = line.strip()
                 if STDERR_DENIAL.match(diagnostic):
                     return session, "approval-blocked"
-                if diagnostic and terminal == SUCCESS[worker]:
+                if terminal == SUCCESS[worker] and (
+                    STDERR_FAILURE.match(diagnostic) or STDERR_LIMIT[worker].match(diagnostic)
+                    or action_required(diagnostic)
+                ):
                     terminal = "worker-error"
     return session, terminal
 

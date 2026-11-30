@@ -1,0 +1,50 @@
+{
+  "started_at_utc": "2026-11-30T12:45:45.533Z",
+  "exit_code": 0,
+  "initialize": {
+    "status": "성공"
+  },
+  "version": "0.172.0",
+  "reply": {
+    "result": {
+      "ordinaryUsageAllowed": true,
+      "rateLimits": {
+        "limitId": "codex",
+        "planType": "prolite",
+        "rateLimitReachedType": null,
+        "limitName": null,
+        "primary": {
+          "usedPercent": 1,
+          "windowDurationMins": 10080,
+          "resetsAt": 1796625516
+        },
+        "secondary": null,
+        "credits": {
+          "hasCredits": false,
+          "unlimited": false,
+          "balance": "0"
+        }
+      },
+      "rateLimitsByLimitId": {
+        "codex": {
+          "limitId": "codex",
+          "planType": "prolite",
+          "rateLimitReachedType": null,
+          "limitName": null,
+          "primary": {
+            "usedPercent": 1,
+            "windowDurationMins": 10080,
+            "resetsAt": 1796625516
+          },
+          "secondary": null,
+          "credits": {
+            "hasCredits": false,
+            "unlimited": false,
+            "balance": "0"
+          }
+        }
+      }
+    }
+  },
+  "observed_at_utc": "2026-11-30T12:45:46.242Z"
+}
