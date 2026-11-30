@@ -149,7 +149,7 @@ class TeamUpTest(unittest.TestCase):
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
             cwd=self.cwd, text=True,
         ).strip()
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             schema = V3_SCHEMA
             if version >= 4:
                 schema = schema.replace("('claude', 'codex')", "('claude', 'codex', 'agy')")
@@ -501,7 +501,7 @@ class TeamUpTest(unittest.TestCase):
         self.invoke("run-create", "--goal", "Run", "--slots", 1, expected=1)
         self.assertFalse(self.db.exists())
         self.assertEqual(self.invoke("init")["schema_version"], 6)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
 
@@ -511,10 +511,10 @@ class TeamUpTest(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
         self.invoke("init")
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
 
     def test_init_and_status_warn_on_affected_sqlite_versions(self):
@@ -559,7 +559,7 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual(len(ids), workers * tasks_per_worker)
         status = self.invoke("status", run)
         self.assertEqual({task["id"] for task in status["tasks"]}, ids)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             events = db.execute("SELECT kind, task_id FROM events WHERE run_id = ?", (run,)).fetchall()
         self.assertCountEqual(events, [("run-created", None), *(("task-created", task) for task in ids)])
 
@@ -690,7 +690,7 @@ class TeamUpTest(unittest.TestCase):
         self.create_legacy_db(version)
         denied = self.invoke("status", 7, expected=1)
         self.assertIn("run init with --db pointing", denied.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             original_rows = [line for line in db.iterdump() if line.startswith("INSERT INTO ")]
         upgraded_rows = []
         for line in original_rows:
@@ -709,7 +709,7 @@ class TeamUpTest(unittest.TestCase):
         self.assertIsNone(status["dispatches"][0]["notes_version"])
         for field in ("progress_text", "progress_step", "progress_total", "progress_at"):
             self.assertIsNone(status["dispatches"][0][field])
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertIn("tasks_run", [row[1] for row in db.execute("PRAGMA index_list(tasks)")])
@@ -728,7 +728,7 @@ class TeamUpTest(unittest.TestCase):
         )
         self.assertIn("invalid choice: 'agy'", result.stderr)
         self.assertEqual(self.invoke("init")["schema_version"], 6)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
         self.assertEqual(self.invoke("note", 7, "Use the existing checklist")["notes_version"],
                          status["run"]["notes_version"] + 1)
@@ -945,30 +945,30 @@ class TeamUpTest(unittest.TestCase):
         self.assertIn("schema version 3", result.stderr)
         self.assertIn("run init", result.stderr)
         self.assertIn(str(self.db), result.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_init_rolls_back_v3_upgrade_when_foreign_key_check_fails(self):
         self.create_legacy_db(3)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("UPDATE dispatches SET task_id = 99 WHERE id = 29")
         original = self.db.read_bytes()
 
         result = self.invoke("init", expected=1)
         self.assertIn("foreign key check failed", result.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(self.db.read_bytes(), original)
 
     def test_init_refuses_v2_and_preserves_the_existing_database(self):
         self.invoke("init")
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("PRAGMA user_version=2")
         result = self.invoke("init", expected=1)
         self.assertIn("schema version 2", result.stderr)
         self.assertIn("new --db path", result.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
 
     def test_done_accepts_utf8_evidence_file(self):
@@ -986,7 +986,7 @@ class TeamUpTest(unittest.TestCase):
 
         reported = self.invoke("done", dispatch, "--turn", turn, "--evidence-file", path)
         self.assertEqual(reported["evidence"], evidence)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             stored, = db.execute("SELECT evidence FROM dispatches WHERE id = ?", (dispatch,)).fetchone()
         self.assertEqual(json.loads(stored), evidence)
         inline = self.invoke("done", dispatch, "--turn", turn, "--evidence", value)
@@ -1131,7 +1131,7 @@ class TeamUpTest(unittest.TestCase):
         replacement = self.invoke("retry", dispatch, "--override")
         self.assertEqual(replacement["retry_of"], dispatch)
         self.assertEqual(replacement["attempt"], 4)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             overrides = db.execute("SELECT dispatch_id, data FROM events WHERE kind = 'retry-override'").fetchall()
         self.assertEqual(
             [(dispatch_id, json.loads(data)["retry_of"]) for dispatch_id, data in overrides],
@@ -1196,7 +1196,7 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual(recovered, {**ended, "session": "logged-thread"})
         self.assertEqual(self.invoke(*start, "--session", "logged-thread"), recovered)
         self.invoke(*start, "--session", "different-thread", expected=1)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             events = db.execute("SELECT data FROM events WHERE kind = 'session-recovered'").fetchall()
         self.assertEqual([json.loads(data) for (data,) in events], [{"turn": turn, "session": "logged-thread"}])
         self.assertEqual(self.begin(dispatch), turn + 1)
@@ -1336,7 +1336,7 @@ class TeamUpTest(unittest.TestCase):
         observed = self.invoke("wait", run, "--timeout", timeout)
         self.assertEqual([event["kind"] for event in observed["events"]], [])
         self.assertGreaterEqual(time.monotonic() - started_at, timeout)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             last_event = db.execute("SELECT max(id) FROM events WHERE run_id = ?", (run,)).fetchone()[0]
         self.assertEqual(observed["cursor"], last_event)
         self.assertEqual(self.invoke("ack", run, observed["cursor"])["cursor"], last_event)
@@ -1357,7 +1357,7 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual((report["progress_step"], report["progress_total"]), (1, 3))
         self.assertEqual(report["progress_at"], report["heartbeat_at"])
         saved = self.invoke("status", run)["dispatches"][0]
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             event = json.loads(db.execute(
                 "SELECT data FROM events WHERE kind = 'progress' AND dispatch_id = ? ORDER BY id DESC LIMIT 1",
                 (dispatch,),
@@ -1455,10 +1455,10 @@ class TeamUpTest(unittest.TestCase):
 
     def test_board_groups_each_task_once_from_the_users_view(self):
         run, ids = self.build_board_run()
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             before = list(db.iterdump())
         board = self.invoke("board", run, "--json")
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(list(db.iterdump()), before)
         self.assertEqual(set(board), {"run_id", "groups", "claude_slots"})
         groups = {group["key"]: {task["task_id"]: task["fact"] for task in group["tasks"]}
@@ -1693,7 +1693,7 @@ class TeamUpTest(unittest.TestCase):
 
     def test_wait_cursor_preserves_actionable_events_beyond_a_full_batch(self):
         run = self.run_create()
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.executemany(
                 "INSERT INTO events(run_id, kind, at, data) VALUES (?, ?, '2026-11-21', '{}')",
                 [(run, "heartbeat")] * 101 + [(run, "done")] * 101 + [(run, "heartbeat")],
