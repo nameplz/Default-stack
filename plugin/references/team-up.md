@@ -2,11 +2,11 @@
 
 Use one coordinator for one active Run in one local Git repository. Start only workers owned by the Run. Keep their execution handles and SQLite records so you can recover after a coordinator restart.
 
-Use `claude` or `codex` for new Tasks. agy remains available as an interactive coordinator that the user starts directly.
+Use `claude`, `codex`, or `cursor` for new Tasks. agy remains available as an interactive coordinator that the user starts directly.
 
 ## Identify the host and open the Run
 
-1. In the Claude desktop app's Code tab, use the host's side-session tools when they are available. Note whether the current turn came from the user or a background notification. In the Claude Code CLI, use shell jobs for external workers. In an interactive Codex CLI session, follow the [Codex coordinator procedure](#codex-coordinator). In an interactive agy session, follow the [agy coordinator procedure](#agy-coordinator).
+1. In the Claude desktop app's Code tab, use the host's side-session tools when they are available. Note whether the current turn came from the user or a background notification. In the Claude Code CLI, use shell jobs for external workers. In an interactive Codex CLI session, follow the [Codex coordinator procedure](#codex-coordinator). In an interactive agy session, follow the [agy coordinator procedure](#agy-coordinator). In the Cursor editor Agent chat or the interactive agent CLI, follow the [Cursor coordinator procedure](#cursor-coordinator).
 2. Use Python 3 with the SQLite WAL-reset fix for the coordinator and worker commands. For Claude workers, use the same executable in the Bash allow rule. `init` and `status` warn if the current Python uses an affected version. The fix is in SQLite 3.51.3 and later, with backports starting at 3.44.6 and 3.50.7 on their respective branches. [SQLite's WAL-reset notes](https://www.sqlite.org/wal.html#the_wal_reset_bug)
 3. Resolve `scripts/team_up.py` relative to the installed `SKILL.md`. Set `script` to its absolute path and `python` to the selected Python executable. Run `init` from the target repository before any worker connects. Keep the absolute DB path returned by `init`. Set `db` to that path and `state_dir` to its parent. Give each worker the same DB path. Worktree and merge checks use the Git common directory saved at `init`, so with an absolute `--db` path they work from any directory.
 4. On pickup, reuse the saved DB path and open the existing Run with `status <run-id>`. Reconcile its worker handles, worktrees, unprocessed events, and pending questions before reserving anything. The DB path defaults to `~/.local/state/default-stack/team-up/<repo-id>.db`. The ID is the first 16 hex digits of the SHA-256 of the real path returned by `git rev-parse --path-format=absolute --git-common-dir`.
@@ -77,6 +77,24 @@ agy --conversation "$coordinator_conversation_id"
 ```
 
 Name the Run ID and absolute DB path when picking up. On restart, check `status`, verify each worker using its saved PID and process start identity, and read its saved output and exit-status files to reconcile reports and confirmed exits. Keep the slot reserved while liveness is unknown.
+
+### Cursor coordinator
+
+Use the Cursor editor Agent chat, or the interactive agent CLI, in the target repository.
+
+Use the same DB commands as the Claude, Codex, and agy hosts. Open the Run with `init`, `run-create`, and `task-create`. Dispatch workers with `reserve`, `begin`, and `started`. Track work with `wait`, `ack`, `status`, `turn-ended`, and `exited`. Finish with `delivered` and `cleanup`.
+
+Launch `claude`, `codex`, and `cursor` workers as background shell jobs in the prepared worktree. Save each worker's PID and process start identity, and the paths of its output and exit-status files. Poll with `wait <run-id> --timeout 30`. After each return, reconcile questions, `done` reports, and exits, then pass the returned cursor to `ack`. Record `exited` only after confirming the actual exit code. There is no host notification. Worker completion does not start a new coordinator turn.
+
+Background shell job survival in the Cursor editor agent is unverified.
+
+Keep the coordinator turn active while workers run when possible. If you end the turn, save the chat ID. `agent ls` lists chats. Resume that chat and name the Run ID and the absolute DB path.
+
+```sh
+agent --resume "$chat_id"
+```
+
+On restart, check `status`, verify each worker using its saved PID and process start identity, and read its saved output and exit-status files. Keep the slot reserved while liveness is unknown.
 
 ## Record a gate decision
 
@@ -212,6 +230,40 @@ Resume in the same worktree. Reapply the rules for the follow-up brief.
 
 After each turn, the coordinator must check JSON `permission_denials` and the corresponding DB writes, even if Claude exits with code 0. A denial that blocks the Task becomes a worker question. If the denial also prevents the worker from recording its question, use the saved JSON to identify the blocker. Preserve the JSON output in the worker log and resolve the permission issue before resuming.
 
+### Cursor worker
+
+Launch the worker from a coordinator-owned background job in the prepared worktree.
+
+```sh
+agent -p --trust --workspace "$worktree" --output-format stream-json "$brief"
+```
+
+Do not use the CLI worktree option. That option creates a separate worktree under `~/.cursor/worktrees`. Never use the force-allow or run-everything flags. Never pass an API key flag. Workers use the user's own `agent` login.
+
+The first stream-json line is a system event with subtype `init`. It carries `session_id`, `model`, `permissionMode`, and `cwd`. Save `session_id` with `started --session`. The last line is a result event with subtype `success`, `is_error`, and `session_id`. A failure is a non-zero exit. The stream can end without a result event.
+
+Resume in the same worktree.
+
+```sh
+agent -p --resume "$session_id" --trust --workspace "$worktree" --output-format stream-json "$brief"
+```
+
+`agent -p --resume` with the saved `session_id` continued the same session. Every stream-json event, including the system init event, carried the original `session_id`, and the worker kept the earlier turn's context.
+
+Print mode follows the same allow and deny rules and cannot prompt. Writes inside the workspace are allowed. Absence of a Write rule did not block a write outside the workspace. Put per-worker allow rules in the worktree's `.cursor/cli.json`. That file is a project file, and only permissions can be set at project level. Add `/.cursor/cli.json` to the Git common directory's `info/exclude` so the file never lands in a commit. Do not edit the user's global CLI config.
+
+`Shell(commandBase)` uses the first token as `commandBase`. `Shell(command:args)` uses globs. `Read(path)` and `Write(path)` take a path. A relative path is workspace-scoped. An absolute path reaches outside the workspace. `WebFetch(domain)` names a domain. Deny takes precedence.
+
+Use `Shell($python:$script *)` for the DB prefix. With the absolute Python path and the absolute `team_up.py` path, that rule in the worktree's `.cursor/cli.json` allowed the worker's `team_up.py` calls. Those calls wrote the DB outside the workspace in the default permission mode. Use `Shell(git:--no-pager diff *)` and `Shell(git:--no-optional-locks status *)` for Diff. Use a `Shell(scripts/verify)` rule for Verify.
+
+Cursor has no `permission_denials` field. After each turn the coordinator checks the stream-json `tool_call` events and the DB writes.
+
+In agent 2026.11.22, print mode does not wait for approval. This is observed behavior, not documented behavior. A call that needs approval appears as an `interaction_query` request event, for example `webFetchRequestQuery` with `skipApproval` false, and then a response event whose result is rejected with reason `User Rejected`. The `tool_call` completed event carries the same rejected result. In this run a `WebFetch(cursor.com)` allow rule in `.cursor/cli.json` did not approve `https://cursor.com/terms-of-service`. The same run approved `https://cursor.com/docs/cli/headless`. A Shell call that matches no allow rule is not sent as an `interaction_query`. Its `tool_call` completed event carries rejected with an empty reason. In this run the file edit tool wrote `/tmp/build_ev.py` outside the workspace with no `Write` rule.
+
+Put the evidence file inside the worktree under an excluded path and pass it with `done --evidence-file`.
+
+`review-main` placement is not supported for Cursor workers.
+
 ## Review the live patch in the main checkout
 
 Reserve a read-only Task with `reserve <run-id> --task <task-id> --review-main --worktree "$review_checkout" --branch "$review_branch"`. Use the primary checkout's absolute physical path and current branch. Set `state_dir` to a dedicated directory outside any Git checkout, with no overlap with the review checkout or its Git directory. Use an absolute DB path in that directory and save the brief and worker logs there.
@@ -282,7 +334,7 @@ Use `ask --timeout <seconds>` only when the worker must continue in the same tur
 
 If the current turn has no runtime handle, `turn-ended` and `exited` warn on stderr and still save the report. This lets you record a confirmed exit after a missed `started`. An `exited --start-failed` report has no runtime warning.
 
-If worker activity is still expected in the Claude desktop app's Code tab, start `wait <run-id> --timeout 30` as a background Bash job and end the turn. The job's completion wakes the coordinator. In an active CLI coordinator, poll with `wait <run-id> --timeout 30` and reconcile after each return. If the CLI coordinator exits, resume its saved session and name the absolute DB path and Run ID in the prompt. Use `claude -p --resume <coordinator-session-id>` for Claude Code CLI. For Codex CLI, follow the [Codex coordinator pickup procedure](#codex-coordinator). For agy, follow the [agy coordinator pickup procedure](#agy-coordinator).
+If worker activity is still expected in the Claude desktop app's Code tab, start `wait <run-id> --timeout 30` as a background Bash job and end the turn. The job's completion wakes the coordinator. In an active CLI coordinator, poll with `wait <run-id> --timeout 30` and reconcile after each return. If the CLI coordinator exits, resume its saved session and name the absolute DB path and Run ID in the prompt. Use `claude -p --resume <coordinator-session-id>` for Claude Code CLI. For Codex CLI, follow the [Codex coordinator pickup procedure](#codex-coordinator). For agy, follow the [agy coordinator pickup procedure](#agy-coordinator). For Cursor, follow the [Cursor coordinator pickup procedure](#cursor-coordinator).
 
 ## Follow up on pull requests
 
@@ -323,3 +375,5 @@ Use a positive whole number with `--watch` to keep the board current. When every
 ## Limits
 
 Run on a single machine in one local repository. Keep the coordinator's watch scoped to one Run. Coordination in the Codex Desktop app and Codex App Server is unverified and unsupported. Codex shell-session survival across coordinator exit, maximum Codex shell wait, CLI background `wait` auto-wake, and live desktop takeover of external Codex threads remain unverified. agy auto-wake (background task wake, timers, `/swarm`, and `agy acp`) is unverified. In agy, Auto mode without `--sandbox` can bypass the command sandbox. Independent worker limits and WAL lock wait with dozens of workers also remain unverified. For the Orca migration, the user controls when to disable `~/.agents/skills/orchestration`.
+
+Use official, unmodified `claude`, `codex`, and `agent` binaries only. team-up never reads, copies, or passes another tool's credentials. Each tool signs in through its own login. One user runs team-up on that user's own repositories. Do not use shared accounts. `run-create --claude-slots` caps concurrent Claude workers. The default is 2 and the maximum is 3. See Terms basis in the README Team-up section. Background shell job survival in the Cursor editor agent is unverified.

@@ -37,7 +37,7 @@ Read the chosen [feature recipe](features/README.md). Start a fresh sandbox and 
 
 Use the drive argument from the [feature map](features/README.md). Exit 0 means PASS, exit 1 means a user-facing check is FAILING, and exit 2 means the helper could not finish. Rerun doctor after a failed drive and inspect the transcript before classifying it. Clean up after each attempt.
 
-The helper runs the coordinator commands as CLI subprocesses in the disposable repository. It runs worker commands as separate CLI subprocesses in the assigned checkout. Runtime handles and session IDs identify shell-role turns. An optional live Claude Code, Codex CLI, or user-started interactive agy coordinator run with Claude Code or Codex workers requires a separate verification pass covering host launch, permissions, notifications or shell-handle polling, and real session resume.
+The helper runs the coordinator commands as CLI subprocesses in the disposable repository. It runs worker commands as separate CLI subprocesses in the assigned checkout. Runtime handles and session IDs identify shell-role turns. An optional live Claude Code, Codex CLI, or user-started interactive agy coordinator run with Claude Code or Codex workers requires a separate verification pass covering host launch, permissions, notifications or shell-handle polling, and real session resume. A live Cursor coordinator or Cursor worker run needs its own separate verification pass for launch, permissions, polling, and resume.
 
 The board and PR follow-up journeys use a local fake `gh` on the sandbox's PATH. The [migration journey](features/migration-v6.md) creates separate v4 and v5 DBs with historical CLIs from the fetched Git history.
 
