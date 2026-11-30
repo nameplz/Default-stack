@@ -54,6 +54,7 @@
 | 기존 v4의 agy Task·Dispatch·이벤트·결과 보존. 조회와 중단 요청, 실제 종료 확인 후 `exited`, 결과 전달·정리는 허용. `stop`은 요청 기록이며 실제 종료는 호스트에서 확인. 남은 작업은 기존 워커 종료 확인 후 Claude·Codex Task로 새로 계획하며 자동 변환하지 않음 | 과거 이력과 미전달 결과를 보존하고 새 실행만 차단. v4 도입 당시 실행 실험은 [과거 agy 실험](research/team-up-agy-exp.md)에 보존 |
 | `init`은 스키마 v3 DB를 제자리에서 v4로 마이그레이션하고, v3 DB에 다른 명령을 실행하면 `init` 실행을 안내. v2 이하 DB는 기존과 같이 새 `--db` 경로 요구 | 사용자 선택: 기존 Run 이력을 보존하면서 v4로 전환. 당시 추가한 `agy` 워커 유형은 과거 기록 호환용으로 유지 |
 | Claude 워커용 `done --evidence-file <path>` 플래그 추가 및 해당 명령 접두사 허용 | Claude print 모드가 `--evidence "$(cat file)"` 명령 치환을 거부함 |
+| Cursor는 일급 호스트이자 워커 | 공식 Cursor 플러그인 패키징과 `agent` print 모드가 있다. 약관에서 확인한 문장은 README Team-up의 Terms basis에만 적는다. Claude 동시 슬롯은 `run-create --claude-slots`이고 기본값은 2, 최대값은 3이다 |
 
 ## 후보
 

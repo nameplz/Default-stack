@@ -1,6 +1,6 @@
 # Default-stack
 
-Skills for Claude Code, Codex, and Antigravity (agy): shape a vague idea in casual chat, then set repositories up so checks, not instructions, hold agents to the work and changes merge themselves once `verify` passes.
+Skills for Claude Code, Codex, Cursor, and Antigravity (agy): shape a vague idea in casual chat, then set repositories up so checks, not instructions, hold agents to the work and changes merge themselves once `verify` passes.
 
 ```
 coffee-chat
@@ -20,7 +20,7 @@ Every skill runs only when you invoke it. Docs go to existing project docs when 
 
 ## Install
 
-`apply-stack`, `ship-it`, `formal`, and `explore` read skills from pstack. Install it first: in Claude Code from [cursor/plugins](https://github.com/cursor/plugins/tree/main/pstack) (`/plugin marketplace add cursor/plugins`, then `/plugin install pstack@cursor-plugins`), in Codex and agy from the port [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude).
+`apply-stack`, `ship-it`, `formal`, and `explore` read skills from pstack. Install it first: in Claude Code from [cursor/plugins](https://github.com/cursor/plugins/tree/main/pstack) (`/plugin marketplace add cursor/plugins`, then `/plugin install pstack@cursor-plugins`), in Codex and agy from the port [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude). Cursor installs pstack and `cursor-team-kit` from the Cursor Marketplace, with no link step.
 
 Optional: pstack is a Cursor plugin, and some skills its workflows use come from the `cursor-team-kit` plugin instead. They are not bundled for other harnesses. Everything still works without them. To add them, link them from [cursor/plugins](https://github.com/cursor/plugins): Claude Code uses `deslop`, `control-ui`, and `control-cli`, and Codex and agy use `control-ui` and `control-cli`. The commands use the Claude Code marketplace copy if it exists, otherwise a clone at `~/.cursor-plugins`. Run them once; the Claude Code copy updates with `claude plugin marketplace update`, the clone with `git -C ~/.cursor-plugins pull`.
 
@@ -64,6 +64,23 @@ codex plugin add default-stack@default-stack
 
 Invoke by mentioning the skill with `$` (registered as `default-stack:coffee-chat`; list with `/skills`).
 
+Cursor on a Teams or Enterprise plan: an admin adds `https://github.com/nameplz/Default-stack` under **Dashboard > Plugins & MCPs > Team Marketplaces > Add Marketplace > Import from Repo**, then members install `default-stack` from **Customize**.
+
+Cursor, as a local plugin from a checkout of this repository (copy it; a symlink does not load), then run **Developer: Reload Window**:
+
+```sh
+mkdir -p ~/.cursor/plugins/local
+cp -R plugin ~/.cursor/plugins/local/default-stack
+```
+
+Cursor CLI, from a checkout of this repository:
+
+```
+agent --plugin-dir ./plugin
+```
+
+Invoke with `/coffee-chat`.
+
 Antigravity (agy), from a checkout of this repository:
 
 ```
@@ -88,13 +105,24 @@ codex plugin marketplace upgrade default-stack
 codex plugin add default-stack@default-stack
 ```
 
+Cursor local plugin: pull this repository, replace the copy, then run **Developer: Reload Window**:
+
+```sh
+rm -rf ~/.cursor/plugins/local/default-stack
+cp -R plugin ~/.cursor/plugins/local/default-stack
+```
+
+Cursor CLI: pull this repository.
+
 agy: pull this repository, then rerun `agy plugin install ./plugin`.
 
 ## Team-up
 
-Run `/default-stack:team-up` in the Claude desktop app's Code tab, the Claude Code CLI, or an interactive agy session you start directly, or invoke `$default-stack:team-up` in an interactive Codex CLI session. Install Python 3 with SQLite's WAL-reset fix (SQLite 3.51.3+, or the 3.44.6+/3.50.7+ backports; `init` and `status` warn otherwise) and the CLI for each external worker type you use (Claude or Codex). See the [coordinator guide](plugin/references/team-up.md).
+Run `/default-stack:team-up` in the Claude desktop app's Code tab, the Claude Code CLI, an interactive agy session you start directly, or the Cursor editor Agent chat or the interactive agent CLI, or invoke `$default-stack:team-up` in an interactive Codex CLI session. Install Python 3 with SQLite's WAL-reset fix (SQLite 3.51.3+, or the 3.44.6+/3.50.7+ backports; `init` and `status` warn otherwise) and the CLI for each external worker type you use (Claude, Codex, or Cursor). See the [coordinator guide](plugin/references/team-up.md).
 
 agy worker dispatch is disabled. Google's [Antigravity terms §6](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq) prohibit third-party agent orchestration with consumer sign-in. team-up does not distinguish authentication types, so it disables agy worker dispatch for all accounts. Existing agy records remain available for inspection, shutdown reconciliation, result delivery, and cleanup; see [existing agy records](plugin/references/team-up.md#existing-agy-records).
+
+Terms basis. [Anthropic legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) says OAuth authentication is intended exclusively for purchasers of Claude Free, Pro, Max, Ultra, Team, and Enterprise subscription plans and is designed to support ordinary use of Claude Code and other native Anthropic applications. It says Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users. It says advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK. [Use the Claude Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540) says that, signed in with a Claude plan, the Claude Agent SDK and `claude -p` still draw from your subscription limits. [Codex non-interactive mode](https://developers.openai.com/codex/noninteractive) says `codex exec` runs Codex non-interactively in scripts and CI. It says `codex exec` reuses saved CLI authentication by default and that CI commonly supplies credentials explicitly. [Cursor headless CLI](https://cursor.com/docs/cli/headless) says to use print mode (`-p, --print`) for non-interactive scripting and automation, and that print mode follows the same approval rules as an interactive session. [Cursor terms of service](https://cursor.com/terms-of-service) section 1.5 is Use Restrictions. It begins "Except and solely to the extent such a restriction is impermissible under applicable law, you may not:" and includes "(viii) harvest, scrape, or extract data from the Service". Those terms say nothing specific about CLI print mode, scripts, or CI.
 
 What you see and control:
 

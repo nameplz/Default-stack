@@ -14,7 +14,7 @@ Prove a property of the code that tests rarely reach, and keep that proof descri
 
 ## Where it lives
 
-- Put the generated skill at `.claude/skills/formal-<area>/` and link it for Codex: `ln -sfn ../../.claude/skills/formal-<area> .agents/skills/formal-<area>`.
+- Put the generated skill at `.claude/skills/formal-<area>/`. Codex reads `.agents/skills`; Claude Code and Cursor read `.claude/skills`. Link it: `ln -sfn ../../.claude/skills/formal-<area> .agents/skills/formal-<area>`.
 - Keep models, harnesses and property files in the repository next to the skill, not in a temp directory.
 
 ## Gate it
