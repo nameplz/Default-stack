@@ -16,8 +16,10 @@ Use one entry per user-facing journey. Follow the baseline in [verify](../SKILL.
 | 8 | [Worker progress and stalled status](progress.md) | `progress` |
 | 9 | [HTML board and watch](board-html.md) | `board-html` |
 | 10 | [Pull request follow-up](pr-follow-up.md) | `pr-follow-up` |
-| 11 | [Upgrade v4 and v5 databases](migration-v6.md) | `migration-v6` |
+| 11 | [v4·v5 DB에서의 이관 호환성](migration-v6.md) | `migration-v6` |
 | 12 | [Run a Cursor Task when Claude slots are full](cursor-claude-cap.md) | `cursor-claude-cap` |
+| 13 | [v6 DB를 v7으로 이관](migration-v7.md) | `migration-v7` |
+| 14 | [Codex 동일 세션 수동 재개](resume-same.md) | `resume-same` |
 
 ## Driving conventions
 

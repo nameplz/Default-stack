@@ -41,6 +41,8 @@ The helper runs the coordinator commands as CLI subprocesses in the disposable r
 
 The board and PR follow-up journeys use a local fake `gh` on the sandbox's PATH. The [migration journey](features/migration-v6.md) creates separate v4 and v5 DBs with historical CLIs from the fetched Git history.
 
+[v7 이관 여정](features/migration-v7.md)은 v6 CLI와 일회용 백업·손상 DB를 사용한다. [수동 재개 여정](features/resume-same.md)은 가짜 Codex의 호출 횟수, PID, brief 일치 여부를 DB와 대조한다. 실호스트 검증은 승인된 셸에서 일회용 저장소와 절대 DB 경로로 따로 실행한다.
+
 ## Evidence
 
 Keep the directory printed by `mktemp`. Record its path and the journey name in the result.

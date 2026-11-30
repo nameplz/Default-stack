@@ -15,6 +15,7 @@ from team_up_db import (
     transaction,
 )
 from team_up_pr import PR_FIX_LIMIT, pr_conflict
+from team_up_resume import codex_exit_status, resume_status
 
 
 BOARD_GROUPS = (
@@ -110,15 +111,34 @@ def board_pr(pr):
     return "merging", f"{number} {detail}"
 
 
-def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr, now):
+def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr, now, resume=None):
     """Return (group, fact, details) for one task; the first matching group wins."""
     latest = dispatches[-1] if dispatches else None
+    if resume is not None:
+        phase = "resume-starting" if resume["state"] == "authorized" else latest["phase"]
+        reason = resume["action_reason"]
+        details = {"phase": phase, "resume_after": resume["resume_after"], "resume_state": resume["state"],
+                   "action_reason": reason}
+        if phase == "resume-pending":
+            return "needs_user", "재개 호스트 승인 필요", details
+        if reason in ("runtime-unconfirmed", "confirm-shutdown", "worker-not-created", "resume-context-changed"):
+            fact = {"runtime-unconfirmed": "재개 프로세스 확인 필요", "confirm-shutdown": "재개 종료 확인 대기",
+                    "worker-not-created": "재개 워커 생성 실패",
+                    "resume-context-changed": "재개 세션·작업 환경 확인 필요"}[reason]
+            return "needs_user", fact, details
+        if phase == "resume-starting":
+            return "in_progress", "재개 시작 확인 중", details
     if latest and latest["phase"] != "closed":
         pending = [m for m in messages.get(latest["id"], ())
                    if m["kind"] == "question" and m["turn"] == latest["turn"]
                    and m["answer"] is None and not m["consumed"]]
         if pending and not latest["stop_requested"]:
-            return "needs_user", pending[0]["text"], {"questions": [{"id": m["id"], "text": m["text"]} for m in pending]}
+            details = {"questions": [{"id": m["id"], "text": m["text"]} for m in pending]}
+            if latest["phase"] == "waiting" and latest["exit_code"] != 0:
+                details["exit_code"] = latest["exit_code"]
+            return "needs_user", pending[0]["text"], details
+        if latest["phase"] == "waiting" and not latest["stop_requested"]:
+            return "needs_user", "질문 답변 전달 대기", {"phase": "waiting", "exit_code": latest["exit_code"]}
         return "in_progress", elapsed(latest["reserved_at"], now), {"phase": latest["phase"]}
     if latest is None:
         undecided = [g["name"] for g in gates if g["decision"] is None]
@@ -205,6 +225,8 @@ def board(db, args, *, include_slots=False):
             """SELECT p.* FROM pull_requests p JOIN tasks t ON t.id = p.task_id
             WHERE t.run_id = ? AND p.state = 'OPEN'""", (args.run,)
         )}
+        resumes = {item["dispatch_id"]: item for item in resume_status(db, args.run)}
+        host_exits = {(item["dispatch_id"], item["turn"]): item for item in codex_exit_status(db, args.run)}
     groups = {key: [] for key, _ in BOARD_GROUPS}
     for task in tasks:
         history = dispatches.get(task["id"], [])
@@ -212,8 +234,14 @@ def board(db, args, *, include_slots=False):
         group, fact, details = board_entry(
             task, history, dependencies.get(task["id"], []), dependents.get(task["id"], []),
             gates.get(task["id"], []), messages, prs.get(task["id"]), now,
+            resumes.get(latest["id"]) if latest else None,
         )
-        if latest and latest["phase"] == "running":
+        if latest and latest["phase"] == "closed" and latest["outcome"] == "failure":
+            host_exit = host_exits.get((latest["id"], latest["turn"]))
+            if host_exit and host_exit["terminal"] == "approval-blocked":
+                group, fact = "needs_user", "호스트 승인 확인 필요"
+                details["action_reason"] = host_exit["terminal"]
+        if latest and latest["phase"] == "running" and details.get("phase") != "resume-starting":
             last_update = max(filter(None, (latest["heartbeat_at"], latest["progress_at"])), default=None)
             details.update({key: latest[key] for key in
                             ("phase", "progress_text", "progress_step", "progress_total", "progress_at")})
@@ -307,11 +335,15 @@ article.stalled { border-color: var(--stall); }
 
 def render_board_card(task, running):
     stalled = running and task["stalled"]
+    fact = escape(task["fact"])
+    if task.get("phase") == "resume-pending":
+        due = datetime.fromtimestamp(task["resume_after"], timezone.utc)
+        fact += f' · <time datetime="{due.isoformat()}">{due.astimezone():%H:%M:%S}</time>'
     markup = [
         '<article class="stalled">' if stalled else '<article>',
         f'<div class="task-meta"><strong>#{task["task_id"]}</strong> {escape(task["worker"])}</div>',
         f'<p class="goal">{escape(task["goal"])}</p>',
-        f'<p class="fact">{escape(task["fact"])}</p>',
+        f'<p class="fact">{fact}</p>',
     ]
     if running:
         stats = []
