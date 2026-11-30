@@ -231,6 +231,8 @@ def board(db, args, *, include_slots=False):
     ]}
     if include_slots:
         result.update(occupied=occupied, slots=run["slots"])
+    if args.json:
+        result["claude_slots"] = run["claude_slots"]
     return result
 
 

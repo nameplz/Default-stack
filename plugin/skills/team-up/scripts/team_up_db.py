@@ -8,17 +8,18 @@ import sqlite3
 import subprocess
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+DEFAULT_CLAUDE_SLOTS = 2
 RUN_NOTES_LIMIT = 4096
 RUN_NOTES_TRUNCATED = b"\n[Run notes truncated]"
 PROGRESS_TEXT_LIMIT = 200
 STALL_SECONDS = 1800
-ACTIVE_WORKERS = ("claude", "codex")
+ACTIVE_WORKERS = ("claude", "codex", "cursor")
 WAKE_EVENTS = ("question", "done", "pr-checks-failed", "pr-conflict")
 TASKS_SCHEMA = """CREATE TABLE {} (
     id INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES runs(id),
-    worker TEXT NOT NULL CHECK (worker IN ('claude', 'codex', 'agy')),
+    worker TEXT NOT NULL CHECK (worker IN ('claude', 'codex', 'cursor', 'agy')),
     goal TEXT NOT NULL,
     scope TEXT NOT NULL,
     evidence_requirement TEXT NOT NULL,
@@ -151,6 +152,9 @@ CREATE UNIQUE INDEX one_open_pr_per_task ON pull_requests(task_id) WHERE state =
 CREATE UNIQUE INDEX one_open_pr_per_number ON pull_requests(number) WHERE state = 'OPEN';
 CREATE UNIQUE INDEX one_pr_per_approval_gate ON pull_requests(run_id, approval_gate) WHERE approval_gate IS NOT NULL;
 """
+CLAUDE_SLOTS_COLUMN = (
+    f"claude_slots INTEGER NOT NULL DEFAULT {DEFAULT_CLAUDE_SLOTS} CHECK (claude_slots IN (1, 2, 3))"
+)
 
 
 class StateError(Exception):
@@ -198,38 +202,55 @@ def repository_common_dir(db):
     return row[0]
 
 
-def migrate_v3(db, repo_common_dir):
+def rebuild_tasks(db):
+    schema_objects = db.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='tasks' "
+        "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+    ).fetchall()
+    db.execute(TASKS_SCHEMA.format("new_tasks"))
+    db.execute("""
+        INSERT INTO new_tasks
+        SELECT id, run_id, worker, goal, scope, evidence_requirement,
+               completed_at, merged_base, merged_commit
+        FROM tasks
+    """)
+    db.execute("DROP TABLE tasks")
+    db.execute("ALTER TABLE new_tasks RENAME TO tasks")
+    for row in schema_objects:
+        db.execute(row["sql"])
+
+
+def initialize(db, repo_common_dir):
     db.execute("PRAGMA foreign_keys=OFF")
     try:
         with transaction(db):
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (3, 4, SCHEMA_VERSION):
+            if version == 0:
+                if db.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchone():
+                    raise StateError("refusing to initialize an existing database with unknown objects")
+                for statement in SCHEMA.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                db.execute("INSERT INTO repository(id, common_dir) VALUES (1, ?)", (str(repo_common_dir),))
+            elif version not in (3, 4, 5, SCHEMA_VERSION):
                 raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
                                  "keep the existing DB and run init with a new --db path")
-            if repository_common_dir(db) != str(repo_common_dir):
+            elif repository_common_dir(db) != str(repo_common_dir):
                 raise StateError("database belongs to a different repository")
-            if version != 3:
+            if version == SCHEMA_VERSION:
                 return
-            schema_objects = db.execute(
-                "SELECT sql FROM sqlite_master WHERE tbl_name='tasks' "
-                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
-            ).fetchall()
-            db.execute(TASKS_SCHEMA.format("new_tasks"))
-            db.execute("""
-                INSERT INTO new_tasks
-                SELECT id, run_id, worker, goal, scope, evidence_requirement,
-                       completed_at, merged_base, merged_commit
-                FROM tasks
-            """)
-            db.execute("DROP TABLE tasks")
-            db.execute("ALTER TABLE new_tasks RENAME TO tasks")
-            for row in schema_objects:
-                db.execute(row["sql"])
+            if version:
+                rebuild_tasks(db)
+            if version < 5:
+                for statement in V5_SCHEMA.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+            db.execute(f"ALTER TABLE runs ADD COLUMN {CLAUDE_SLOTS_COLUMN}")
             violation = db.execute("PRAGMA foreign_key_check").fetchone()
             if violation is not None:
-                raise StateError(f"cannot upgrade schema version 3: foreign key check failed "
+                raise StateError(f"cannot initialize schema version {version}: foreign key check failed "
                                  f"for {violation['table']} row {violation['rowid']}")
-            db.execute("PRAGMA user_version=4")
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     finally:
         db.execute("PRAGMA foreign_keys=ON")
 
@@ -247,43 +268,19 @@ def connect(path, repo_common_dir=None):
         db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA foreign_keys=ON")
         db.row_factory = sqlite3.Row
-        with transaction(db, write=False):
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0 and create:
-                if db.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchone():
-                    raise StateError("refusing to initialize an existing database with unknown objects")
-            elif version in (3, 4) and not create:
-                raise StateError(f"database schema version {version} at {path}; run init with --db pointing "
-                                 "to this file to upgrade")
-            elif version not in (3, 4, SCHEMA_VERSION):
-                raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
-                                 "keep the existing DB and run init with a new --db path")
-            elif create and repository_common_dir(db) != str(repo_common_dir):
-                raise StateError("database belongs to a different repository")
-        if version == 3:
-            migrate_v3(db, repo_common_dir)
         if create:
+            initialize(db, repo_common_dir)
             if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                 if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                     raise StateError("could not enable SQLite WAL mode")
-            with transaction(db):
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (4, SCHEMA_VERSION) and repository_common_dir(db) != str(repo_common_dir):
-                    raise StateError("database belongs to a different repository")
-                if version == 0:
-                    for statement in SCHEMA.split(";"):
-                        if statement.strip():
-                            db.execute(statement)
-                    db.execute("INSERT INTO repository(id, common_dir) VALUES (1, ?)", (str(repo_common_dir),))
-                    version = 4
-                if version == 4:
-                    for statement in V5_SCHEMA.split(";"):
-                        if statement.strip():
-                            db.execute(statement)
-                    db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-                    version = SCHEMA_VERSION
-        if version != SCHEMA_VERSION:
-            raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}")
+        else:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version in (3, 4, 5):
+                raise StateError(f"database schema version {version} at {path}; run init with --db pointing "
+                                 "to this file to upgrade")
+            if version != SCHEMA_VERSION:
+                raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
+                                 "keep the existing DB and run init with a new --db path")
     except BaseException:
         db.close()
         raise
@@ -364,10 +361,11 @@ def record_merge(db, task, base, sha):
     return dict(task_row(db, task["id"]))
 
 
-def occupied_slots(db, run_id):
+def occupied_slots(db, run_id, worker=None):
     return db.execute(
         """SELECT count(*) FROM dispatches d JOIN tasks t ON t.id = d.task_id
-        WHERE t.run_id = ? AND d.phase != 'closed'""", (run_id,)
+        WHERE t.run_id = ? AND d.phase != 'closed' AND (? IS NULL OR t.worker = ?)""",
+        (run_id, worker, worker),
     ).fetchone()[0]
 
 

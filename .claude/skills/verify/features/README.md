@@ -16,7 +16,8 @@ Use one entry per user-facing journey. Follow the baseline in [verify](../SKILL.
 | 8 | [Worker progress and stalled status](progress.md) | `progress` |
 | 9 | [HTML board and watch](board-html.md) | `board-html` |
 | 10 | [Pull request follow-up](pr-follow-up.md) | `pr-follow-up` |
-| 11 | [Upgrade a v4 database](migration-v5.md) | `migration-v5` |
+| 11 | [Upgrade v4 and v5 databases](migration-v6.md) | `migration-v6` |
+| 12 | [Run a Cursor Task when Claude slots are full](cursor-claude-cap.md) | `cursor-claude-cap` |
 
 ## Driving conventions
 

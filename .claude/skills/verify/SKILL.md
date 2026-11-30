@@ -39,7 +39,7 @@ Use the drive argument from the [feature map](features/README.md). Exit 0 means 
 
 The helper runs the coordinator commands as CLI subprocesses in the disposable repository. It runs worker commands as separate CLI subprocesses in the assigned checkout. Runtime handles and session IDs identify shell-role turns. An optional live Claude Code, Codex CLI, or user-started interactive agy coordinator run with Claude Code or Codex workers requires a separate verification pass covering host launch, permissions, notifications or shell-handle polling, and real session resume.
 
-The board and PR follow-up journeys use a local fake `gh` on the sandbox's PATH. The migration journey also creates a separate v4 DB with the historical CLI from the fetched Git history.
+The board and PR follow-up journeys use a local fake `gh` on the sandbox's PATH. The [migration journey](features/migration-v6.md) creates separate v4 and v5 DBs with historical CLIs from the fetched Git history.
 
 ## Evidence
 
