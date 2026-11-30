@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DEFAULT_CLAUDE_SLOTS = 2
 RUN_NOTES_LIMIT = 4096
 RUN_NOTES_TRUNCATED = b"\n[Run notes truncated]"
@@ -26,6 +26,33 @@ TASKS_SCHEMA = """CREATE TABLE {} (
     completed_at TEXT,
     merged_base TEXT,
     merged_commit TEXT
+)"""
+DISPATCHES_SCHEMA = """CREATE TABLE {table} (
+    id INTEGER PRIMARY KEY,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    attempt INTEGER NOT NULL,
+    retry_of INTEGER REFERENCES dispatches(id),
+    phase TEXT NOT NULL CHECK (phase IN ('reserved', 'running', 'turn-ended', 'waiting', 'resume-pending', 'resume-starting', 'closed')),
+    turn INTEGER NOT NULL DEFAULT 0,
+    runtime TEXT,
+    session TEXT,
+    worktree TEXT,
+    branch TEXT,
+    review_main INTEGER NOT NULL DEFAULT 0,
+    unresumable INTEGER NOT NULL DEFAULT 0,
+    reserved_at TEXT NOT NULL,
+    heartbeat_at TEXT,
+    turn_ended_at TEXT,
+    exited_at TEXT,
+    exit_code INTEGER,
+    outcome TEXT,
+    stop_requested INTEGER NOT NULL DEFAULT 0,
+    abandon_reason TEXT,
+    evidence TEXT,
+    keep_open INTEGER NOT NULL DEFAULT 0,
+    taken_over INTEGER NOT NULL DEFAULT 0,
+    delivered INTEGER NOT NULL DEFAULT 0,
+{progress}    UNIQUE (task_id, attempt)
 )"""
 SCHEMA = f"""
 CREATE TABLE repository (
@@ -62,33 +89,7 @@ CREATE TABLE task_gates (
     PRIMARY KEY (task_id, name),
     FOREIGN KEY (run_id, name) REFERENCES gates(run_id, name)
 );
-CREATE TABLE dispatches (
-    id INTEGER PRIMARY KEY,
-    task_id INTEGER NOT NULL REFERENCES tasks(id),
-    attempt INTEGER NOT NULL,
-    retry_of INTEGER REFERENCES dispatches(id),
-    phase TEXT NOT NULL CHECK (phase IN ('reserved', 'running', 'turn-ended', 'waiting', 'closed')),
-    turn INTEGER NOT NULL DEFAULT 0,
-    runtime TEXT,
-    session TEXT,
-    worktree TEXT,
-    branch TEXT,
-    review_main INTEGER NOT NULL DEFAULT 0,
-    unresumable INTEGER NOT NULL DEFAULT 0,
-    reserved_at TEXT NOT NULL,
-    heartbeat_at TEXT,
-    turn_ended_at TEXT,
-    exited_at TEXT,
-    exit_code INTEGER,
-    outcome TEXT,
-    stop_requested INTEGER NOT NULL DEFAULT 0,
-    abandon_reason TEXT,
-    evidence TEXT,
-    keep_open INTEGER NOT NULL DEFAULT 0,
-    taken_over INTEGER NOT NULL DEFAULT 0,
-    delivered INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (task_id, attempt)
-);
+{DISPATCHES_SCHEMA.format(table="dispatches", progress="")};
 CREATE UNIQUE INDEX one_open_task ON dispatches(task_id) WHERE phase != 'closed';
 CREATE UNIQUE INDEX one_open_worktree ON dispatches(worktree) WHERE phase != 'closed';
 CREATE INDEX worktree_history ON dispatches(worktree);
@@ -155,6 +156,47 @@ CREATE UNIQUE INDEX one_pr_per_approval_gate ON pull_requests(run_id, approval_g
 CLAUDE_SLOTS_COLUMN = (
     f"claude_slots INTEGER NOT NULL DEFAULT {DEFAULT_CLAUDE_SLOTS} CHECK (claude_slots IN (1, 2, 3))"
 )
+V7_SCHEMA = """
+ALTER TABLE runs ADD COLUMN auto_continue INTEGER NOT NULL DEFAULT 0 CHECK (auto_continue IN (0, 1));
+CREATE TABLE codex_turn_exits (
+    dispatch_id INTEGER NOT NULL REFERENCES dispatches(id),
+    turn INTEGER NOT NULL CHECK (turn > 0),
+    report TEXT NOT NULL,
+    PRIMARY KEY (dispatch_id, turn)
+);
+CREATE TABLE resume_attempts (
+    dispatch_id INTEGER NOT NULL REFERENCES dispatches(id),
+    from_turn INTEGER NOT NULL CHECK (from_turn > 0),
+    next_turn INTEGER NOT NULL CHECK (next_turn = from_turn + 1),
+    trigger TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('manual', 'auto')),
+    resume_after INTEGER NOT NULL,
+    deadline INTEGER CHECK (deadline >= resume_after),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'claimed', 'authorized', 'started',
+                                        'cancelled', 'expired', 'failed', 'exited')),
+    session TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    confirmed_head TEXT NOT NULL,
+    claim_token TEXT,
+    claim_owner TEXT,
+    claimed_at TEXT,
+    authorized_at TEXT,
+    runtime_identity TEXT,
+    evidence_dir TEXT,
+    action_reason TEXT,
+    cancelled_at TEXT,
+    takeover_requested_at TEXT,
+    exited_at TEXT,
+    PRIMARY KEY (dispatch_id, from_turn),
+    CHECK (state NOT IN ('claimed', 'authorized', 'started') OR claim_token IS NOT NULL),
+    CHECK (state NOT IN ('authorized', 'started', 'exited') OR authorized_at IS NOT NULL),
+    CHECK (state != 'started' OR runtime_identity IS NOT NULL)
+);
+CREATE UNIQUE INDEX one_active_resume ON resume_attempts(dispatch_id)
+WHERE state IN ('pending', 'claimed', 'authorized', 'started');
+CREATE INDEX resume_due ON resume_attempts(resume_after) WHERE state = 'pending';
+"""
 
 
 class StateError(Exception):
@@ -220,6 +262,25 @@ def rebuild_tasks(db):
         db.execute(row["sql"])
 
 
+def rebuild_dispatches(db):
+    schema_objects = db.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='dispatches' "
+        "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+    ).fetchall()
+    columns = ", ".join(row["name"] for row in db.execute("PRAGMA table_info(dispatches)"))
+    db.execute(DISPATCHES_SCHEMA.format(table="new_dispatches", progress="""    notes_version INTEGER,
+    progress_text TEXT,
+    progress_step INTEGER,
+    progress_total INTEGER,
+    progress_at TEXT,
+"""))
+    db.execute(f"INSERT INTO new_dispatches ({columns}) SELECT {columns} FROM dispatches")
+    db.execute("DROP TABLE dispatches")
+    db.execute("ALTER TABLE new_dispatches RENAME TO dispatches")
+    for row in schema_objects:
+        db.execute(row["sql"])
+
+
 def initialize(db, repo_common_dir):
     db.execute("PRAGMA foreign_keys=OFF")
     try:
@@ -232,20 +293,30 @@ def initialize(db, repo_common_dir):
                     if statement.strip():
                         db.execute(statement)
                 db.execute("INSERT INTO repository(id, common_dir) VALUES (1, ?)", (str(repo_common_dir),))
-            elif version not in (3, 4, 5, SCHEMA_VERSION):
+            elif version not in (3, 4, 5, 6, SCHEMA_VERSION):
                 raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
                                  "keep the existing DB and run init with a new --db path")
             elif repository_common_dir(db) != str(repo_common_dir):
                 raise StateError("database belongs to a different repository")
             if version == SCHEMA_VERSION:
                 return
-            if version:
+            if version == 6 and db.execute(
+                "SELECT 1 FROM dispatches WHERE phase IN ('running', 'turn-ended') LIMIT 1"
+            ).fetchone():
+                raise StateError("reconcile active v6 workers before upgrading this database")
+            if 0 < version < 6:
                 rebuild_tasks(db)
             if version < 5:
                 for statement in V5_SCHEMA.split(";"):
                     if statement.strip():
                         db.execute(statement)
-            db.execute(f"ALTER TABLE runs ADD COLUMN {CLAUDE_SLOTS_COLUMN}")
+            if version < 6:
+                db.execute(f"ALTER TABLE runs ADD COLUMN {CLAUDE_SLOTS_COLUMN}")
+            if version:
+                rebuild_dispatches(db)
+            for statement in V7_SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
             violation = db.execute("PRAGMA foreign_key_check").fetchone()
             if violation is not None:
                 raise StateError(f"cannot initialize schema version {version}: foreign key check failed "
@@ -275,7 +346,7 @@ def connect(path, repo_common_dir=None):
                     raise StateError("could not enable SQLite WAL mode")
         else:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version in (3, 4, 5):
+            if version in (3, 4, 5, 6):
                 raise StateError(f"database schema version {version} at {path}; run init with --db pointing "
                                  "to this file to upgrade")
             if version != SCHEMA_VERSION:
@@ -364,7 +435,7 @@ def record_merge(db, task, base, sha):
 def occupied_slots(db, run_id, worker=None):
     return db.execute(
         """SELECT count(*) FROM dispatches d JOIN tasks t ON t.id = d.task_id
-        WHERE t.run_id = ? AND d.phase != 'closed' AND (? IS NULL OR t.worker = ?)""",
+        WHERE t.run_id = ? AND d.phase NOT IN ('closed', 'resume-pending') AND (? IS NULL OR t.worker = ?)""",
         (run_id, worker, worker),
     ).fetchone()[0]
 

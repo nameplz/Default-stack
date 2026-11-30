@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 import time
+from types import SimpleNamespace
 
 
 scripts_dir = str(Path(__file__).resolve().parent)
@@ -62,6 +63,15 @@ try:
         pr_sync,
     )
     from team_up_board import board, board_html, render_board
+    from team_up_codex import (
+        check_session, codex_command, host_context, host_cwd, host_lock, private_directory, read_json, require_host_approval,
+        resume_brief, run_worker, save_json, turn_directory,
+    )
+    from team_up_resume import (
+        InvalidResume, active_attempt, attempt_for_turn, cancel_resume, check_placement, check_token,
+        codex_exit_status, exit_report, fail_unstarted_resume, placement_tag, reserve_or_claim, resume_status,
+        validate_reservation,
+    )
 finally:
     sys.dont_write_bytecode = previous_dont_write_bytecode
 
@@ -339,18 +349,161 @@ def begin(db, args):
                        (dispatch["task_id"],))
         elif phase != "reserved":
             raise StateError("begin requires a reservation or a confirmed exit before resuming")
-        notes_version = run_row(db, dispatch["run_id"])["notes_version"]
-        db.execute(
-            """UPDATE dispatches SET phase = 'running', turn = turn + 1, runtime = NULL,
-            heartbeat_at = ?, turn_ended_at = NULL, exited_at = NULL, exit_code = NULL,
-            progress_text = NULL, progress_step = NULL, progress_total = NULL, progress_at = NULL,
-            outcome = NULL, evidence = NULL, delivered = 0, notes_version = ? WHERE id = ?""",
-            (timestamp(), notes_version, args.dispatch),
-        )
-        dispatch_event(db, dispatch_row(db, args.dispatch), "turn-begun", notes_version=notes_version)
-        result = brief(db, args.dispatch)
-        result["notes"] = brief_notes(db, dispatch["run_id"])
-        return result
+        return open_turn(db, dispatch)
+
+
+def open_turn(db, dispatch):
+    dispatch_id, run_id = dispatch["id"], dispatch["run_id"]
+    notes_version = run_row(db, run_id)["notes_version"]
+    db.execute(
+        """UPDATE dispatches SET phase = 'running', turn = turn + 1, runtime = NULL,
+        heartbeat_at = ?, turn_ended_at = NULL, exited_at = NULL, exit_code = NULL,
+        progress_text = NULL, progress_step = NULL, progress_total = NULL, progress_at = NULL,
+        outcome = NULL, evidence = NULL, delivered = 0, notes_version = ? WHERE id = ?""",
+        (timestamp(), notes_version, dispatch_id),
+    )
+    dispatch_event(db, dispatch_row(db, dispatch_id), "turn-begun", notes_version=notes_version)
+    result = brief(db, dispatch_id)
+    result["notes"] = brief_notes(db, run_id)
+    return result
+
+
+def resume_same(db, args):
+    invalid = None
+    with transaction(db):
+        dispatch = current_turn(db, args)
+        try:
+            return reserve_or_claim(db, dispatch, args, args.db_path)
+        except InvalidResume as exc:
+            fail_unstarted_resume(db, dispatch)
+            invalid = exc
+    raise invalid
+
+
+def authorize_resume(db, args, path, dispatch, binary):
+    attempt = attempt_for_turn(db, args.dispatch, args.turn)
+    check_token(attempt, args.token)
+    if attempt is None or attempt["state"] != "claimed" or dispatch["phase"] != "resume-starting":
+        raise StateError("the reservation is no longer awaiting launch authorization")
+    validate_reservation(db, dispatch, attempt, args.db_path)
+    previous = Path(exit_report(db, args.dispatch, attempt["from_turn"])["evidence_dir"])
+    checks = read_json(previous, "host.json")["checks"]
+    command = codex_command(binary, dispatch, args.db_path.parent, Path(repository_common_dir(db)), attempt["session"])
+    begun = open_turn(db, dispatch)
+    prepared = resume_brief(begun, args.db_path, Path(__file__).resolve(), sys.executable, checks)
+    save_json(path, "brief.json", prepared)
+    db.execute("""UPDATE resume_attempts SET state = 'authorized', authorized_at = ?
+               WHERE dispatch_id = ? AND from_turn = ?""", (timestamp(), args.dispatch, attempt["from_turn"]))
+    dispatch_event(db, begun, "resume-authorized", from_turn=attempt["from_turn"])
+    return command, prepared["prompt"], checks
+
+
+def codex_turn(db, args):
+    require_host_approval(args)
+    path = turn_directory(args.db_path, args.dispatch, args.turn)
+    private_directory(path)
+    with host_lock(path) as owned:
+        if not owned or (path / "launching.json").exists():
+            raise StateError("this turn already has a host launch or an unresolved launch attempt")
+        invalid = None
+        with transaction(db):
+            binary, _, context_tag = host_context()
+            dispatch = dispatch_row(db, args.dispatch)
+            if args.token:
+                if args.brief_file or args.verify_command:
+                    raise StateError("resumed turns use the authorized brief and verification commands")
+                try:
+                    command, prompt, checks = authorize_resume(db, args, path, dispatch, binary)
+                except InvalidResume as exc:
+                    fail_unstarted_resume(db, dispatch)
+                    invalid = exc
+            else:
+                current_turn(db, args)
+                if (args.turn != 1 or dispatch["phase"] != "running" or dispatch["runtime"]
+                        or dispatch["session"] or dispatch["stop_requested"] or dispatch["taken_over"]
+                        or dispatch["abandon_reason"] or dispatch["evidence"]):
+                    raise StateError("initial Codex launch requires a begun, unstarted first turn")
+                if task_row(db, dispatch["task_id"])["worker"] != "codex" or not args.brief_file:
+                    raise StateError("initial Codex launch requires a Codex Task and --brief-file")
+                check_placement(db, dispatch)
+                command = codex_command(binary, dispatch, args.db_path.parent, Path(repository_common_dir(db)), None)
+                prompt, checks = args.brief_file.read_text(encoding="utf-8"), args.verify_command
+            if invalid is None:
+                save_json(path, "host.json", {"context_tag": context_tag, "checks": checks,
+                                              "placement_tag": placement_tag(dispatch)})
+        if invalid is not None:
+            raise invalid
+        run_worker(path, command, host_cwd(dispatch, args.db_path.parent), prompt, args.db_path,
+                   lambda: dispatch_row(db, args.dispatch)["stop_requested"])
+    return {"dispatch_id": args.dispatch, "turn": args.turn, "evidence_dir": str(path)}
+
+
+def runtime_text(identity):
+    return f"pid:{identity['pid']}@{identity['started']}"
+
+
+def reconcile_start(db, dispatch, attempt, identity):
+    runtime = runtime_text(identity)
+    if dispatch["runtime"] and dispatch["runtime"] != runtime:
+        raise StateError("the host process does not match the recorded runtime")
+    if not dispatch["runtime"]:
+        db.execute("UPDATE dispatches SET runtime = ? WHERE id = ?", (runtime, dispatch["id"]))
+        dispatch_event(db, dispatch, "started", runtime=runtime, session=dispatch["session"], unresumable=False)
+    if attempt is not None and attempt["state"] == "authorized":
+        db.execute("""UPDATE resume_attempts SET state = 'started', runtime_identity = ?,
+                   action_reason = CASE WHEN cancelled_at IS NOT NULL THEN 'confirm-shutdown' END
+                   WHERE dispatch_id = ? AND from_turn = ?""",
+                   (json.dumps(identity), dispatch["id"], attempt["from_turn"]))
+
+
+def host_exit_report(path, code):
+    observed = read_json(path, "exit.json")
+    host = read_json(path, "host.json")
+    if not observed or not host or not observed.get("created") or observed.get("streams_eof") is not True:
+        raise StateError("wait for confirmed host exit and both output streams to close")
+    if observed["code"] != code or observed["identity"] != read_json(path, "runtime.json"):
+        raise StateError("the supplied exit disagrees with the Codex host evidence")
+    return {**observed, "adapter": "codex-exec-json-v1", "context_tag": host["context_tag"],
+            "placement_tag": host["placement_tag"], "evidence_dir": str(path)}
+
+
+def codex_reconcile(db, args):
+    path = turn_directory(args.db_path, args.dispatch, args.turn)
+    if not path.is_dir():
+        raise StateError("there is no Codex host journal for this turn")
+    private_directory(path)
+    with host_lock(path) as idle, transaction(db):
+        dispatch = current_turn(db, args)
+        attempt = attempt_for_turn(db, args.dispatch, args.turn)
+        token = args.token if args.token is not None or attempt is None else attempt["claim_token"]
+        check_token(attempt, token)
+        observed = read_json(path, "exit.json")
+        runtime = read_json(path, "runtime.json")
+        if observed and observed["created"]:
+            stopped = bool(dispatch["stop_requested"] or dispatch["taken_over"])
+            return exited(db, SimpleNamespace(dispatch=args.dispatch, turn=args.turn, code=observed["code"],
+                           start_failed=False, stopped=stopped, host_evidence=True, token=token, db_path=args.db_path))
+        if runtime:
+            reconcile_start(db, dispatch, attempt, runtime)
+        if idle and not runtime and (observed or not (path / "launching.json").exists()):
+            if attempt and attempt["state"] in ("authorized", "started"):
+                if attempt["takeover_requested_at"]:
+                    db.execute("UPDATE dispatches SET taken_over = 1 WHERE id = ?", (dispatch["id"],))
+                outcome = "taken-over" if attempt["takeover_requested_at"] else outcome_after_exit(dispatch)
+                now = timestamp()
+                db.execute("UPDATE dispatches SET phase = 'closed', outcome = ?, exited_at = ? WHERE id = ?",
+                           (outcome, now, dispatch["id"]))
+                db.execute("""UPDATE resume_attempts SET state = 'failed', action_reason = 'worker-not-created',
+                           exited_at = ? WHERE dispatch_id = ? AND from_turn = ?""",
+                           (now, dispatch["id"], attempt["from_turn"]))
+                dispatch_event(db, dispatch, "resume-start-failed", reason="worker-not-created")
+            elif observed and dispatch["phase"] == "running":
+                return exited(db, SimpleNamespace(dispatch=args.dispatch, turn=args.turn, code=127, start_failed=True,
+                               stopped=False, host_evidence=False, token=None, db_path=args.db_path))
+        elif idle and attempt and attempt["state"] in ("authorized", "started"):
+            db.execute("""UPDATE resume_attempts SET action_reason = 'runtime-unconfirmed'
+                       WHERE dispatch_id = ? AND from_turn = ?""", (dispatch["id"], attempt["from_turn"]))
+        return brief(db, args.dispatch)
 
 
 def save_worktree(db, dispatch, worktree, branch):
@@ -386,6 +539,16 @@ def started(db, args):
         check_worktree(db, worktree, branch, dispatch_row(db, args.dispatch)["review_main"])
     with transaction(db):
         dispatch = current_turn(db, args)
+        attempt = attempt_for_turn(db, args.dispatch, args.turn)
+        check_token(attempt, args.token)
+        path = turn_directory(args.db_path, args.dispatch, args.turn)
+        if attempt is not None or (path / "launching.json").exists():
+            identity = read_json(path, "runtime.json")
+            if (not identity or args.runtime != runtime_text(identity) or (args.session and args.session != dispatch["session"])
+                    or worktree or args.unresumable):
+                raise StateError("start confirmation must match the authorized host process and session")
+            reconcile_start(db, dispatch, attempt, identity)
+            return brief(db, args.dispatch)
         check_start_registration(db, dispatch)
         phase = dispatch["phase"]
         recovering = phase == "waiting" or (phase == "closed" and dispatch["evidence"])
@@ -442,6 +605,28 @@ def outcome_after_exit(dispatch):
 
 def exited(db, args):
     dispatch = current_turn(db, args)
+    attempt = attempt_for_turn(db, args.dispatch, args.turn)
+    check_token(attempt, args.token)
+    saved = exit_report(db, args.dispatch, args.turn)
+    path = turn_directory(args.db_path, args.dispatch, args.turn)
+    report = None
+    if args.host_evidence:
+        if args.start_failed:
+            raise StateError("use the confirmed host exit for a Codex process that started")
+        report = host_exit_report(path, args.code)
+        if saved is not None:
+            if saved != report:
+                raise StateError("the turn already has a different recorded Codex exit")
+            if dispatch["phase"] != "waiting" or not args.stopped:
+                return brief(db, args.dispatch)
+        reconcile_start(db, dispatch, attempt, report["identity"])
+        if dispatch["session"] is None and report["session"]:
+            db.execute("UPDATE dispatches SET session = ? WHERE id = ?", (report["session"], args.dispatch))
+        dispatch = current_turn(db, args)
+    elif saved is not None or attempt is not None or (path / "launching.json").exists() and not (
+        args.start_failed and (read_json(path, "exit.json") or {}).get("created") is False
+    ):
+        raise StateError("this Codex turn requires the structured host exit report")
     if dispatch["phase"] == "closed":
         if dispatch["exit_code"] == args.code:
             return brief(db, args.dispatch)
@@ -462,11 +647,29 @@ def exited(db, args):
         outcome = "start-failed"
     else:
         outcome = outcome_after_exit(dispatch)
+        if report and dispatch["evidence"]:
+            outcome = json.loads(dispatch["evidence"])["status"]
+        if attempt and attempt["takeover_requested_at"]:
+            db.execute("UPDATE dispatches SET taken_over = 1 WHERE id = ?", (args.dispatch,))
+            if not dispatch["evidence"] and not dispatch["abandon_reason"]:
+                outcome = "taken-over"
     phase = "closed"
-    if outcome == "incomplete" and args.code == 0 and questions(db, dispatch):
-        phase, outcome = "waiting", None
+    if outcome == "incomplete":
+        if questions(db, dispatch) and ((args.code == 0 and report is None)
+                                        or question_session_valid(db, dispatch, args.db_path, report)):
+            phase, outcome = "waiting", None
+        elif report and (args.code != 0 or report["terminal"] != "turn.completed"
+                         or report["session"] != dispatch["session"]):
+            outcome = "failure"
+    now = timestamp()
     db.execute("UPDATE dispatches SET phase = ?, outcome = ?, exited_at = ?, exit_code = ? WHERE id = ?",
-               (phase, outcome, timestamp(), args.code, args.dispatch))
+               (phase, outcome, now, args.code, args.dispatch))
+    if report and saved is None:
+        db.execute("INSERT INTO codex_turn_exits VALUES (?, ?, ?)",
+                   (args.dispatch, args.turn, json.dumps(report)))
+    if attempt is not None:
+        db.execute("""UPDATE resume_attempts SET state = 'exited', exited_at = ?, action_reason = NULL
+                   WHERE dispatch_id = ? AND from_turn = ?""", (now, args.dispatch, attempt["from_turn"]))
     if outcome == "abandoned":
         db.execute(
             """UPDATE tasks SET completed_at = NULL WHERE id = ? AND merged_commit IS NULL
@@ -475,6 +678,21 @@ def exited(db, args):
         )
     dispatch_event(db, dispatch, "exited", code=args.code, stopped=args.stopped, phase=phase, outcome=outcome)
     return brief(db, args.dispatch)
+
+
+def question_session_valid(db, dispatch, db_path, report):
+    if not dispatch["session"] or dispatch["unresumable"] or report and report["session"] != dispatch["session"]:
+        return False
+    try:
+        check_placement(db, dispatch, check_claim=False)
+        if report:
+            _, home, context_tag = host_context()
+            if context_tag != report["context_tag"]:
+                return False
+            check_session(home, dispatch["session"], host_cwd(dispatch, db_path.parent))
+    except (StateError, OSError):
+        return False
+    return True
 
 
 def request_stop(db, args):
@@ -491,7 +709,8 @@ def request_stop(db, args):
         return brief(db, args.dispatch)
     if dispatch["stop_requested"] and (reason is None or dispatch["abandon_reason"]):
         return brief(db, args.dispatch)
-    never_begun = dispatch["phase"] == "reserved"
+    cancelled_resume = cancel_resume(db, dispatch)
+    never_begun = dispatch["phase"] == "reserved" or cancelled_resume
     db.execute(
         """UPDATE dispatches SET stop_requested = 1, abandon_reason = ?, phase = ?, outcome = ? WHERE id = ?""",
         (reason, "closed" if never_begun else dispatch["phase"],
@@ -675,12 +894,18 @@ def wait(db, args):
                     (args.run, cursor, *kinds),
                 )]
                 if len(events) > 100:
-                    return {"events": events[:100], "cursor": events[99]["id"]}
-                cursor = db.execute(
-                    "SELECT coalesce(max(id), ?) FROM events WHERE run_id = ? AND id > ?",
-                    (cursor, args.run, cursor),
-                ).fetchone()[0]
-                return {"events": events, "cursor": cursor}
+                    events, cursor = events[:100], events[99]["id"]
+                else:
+                    cursor = db.execute(
+                        "SELECT coalesce(max(id), ?) FROM events WHERE run_id = ? AND id > ?",
+                        (cursor, args.run, cursor),
+                    ).fetchone()[0]
+                result = {"events": events, "cursor": cursor}
+                resumes = [item for item in resume_status(db, args.run)
+                           if item["state"] in ("pending", "claimed", "authorized", "started")]
+                if resumes:
+                    result["resume_attempts"] = resumes
+                return result
         remaining = deadline - time.monotonic()
         if args.sync_prs is not None:
             remaining = min(remaining, next_sync - time.monotonic())
@@ -721,6 +946,8 @@ def status(db, args):
         result["notes"] = [dict(row) for row in db.execute(
             "SELECT * FROM run_notes WHERE run_id = ? ORDER BY id", (args.run,)
         )]
+        result["resume_attempts"] = resume_status(db, args.run)
+        result["codex_exits"] = codex_exit_status(db, args.run)
         return result
 
 
@@ -731,8 +958,12 @@ def flag_dispatch(db, args):
         raise StateError("delivery requires a recorded completion report")
     if dispatch[field]:
         return brief(db, args.dispatch)
+    attempt = active_attempt(db, args.dispatch) if field == "taken_over" else None
+    if attempt is not None and not cancel_resume(db, dispatch, takeover=True):
+        dispatch_event(db, dispatch, "takeover-requested")
+        return brief(db, args.dispatch)
     db.execute(f"UPDATE dispatches SET {field} = 1 WHERE id = ?", (args.dispatch,))
-    if field == "taken_over" and dispatch["phase"] == "reserved":
+    if field == "taken_over" and (dispatch["phase"] == "reserved" or attempt is not None):
         db.execute("UPDATE dispatches SET phase = 'closed', outcome = 'taken-over' WHERE id = ?", (args.dispatch,))
     dispatch_event(db, dispatch, args.command)
     return brief(db, args.dispatch)
@@ -864,15 +1095,35 @@ def parser():
     retry_command.add_argument("--override", action="store_true",
                                help="allow one retry after three failed starts on user instruction")
     command("begin", begin, "dispatch", writes=False)
+    resume = command("resume-same", resume_same, "dispatch", writes=False, turn=True)
+    resume.add_argument("--confirmed-head", type=nonempty)
+    resume.add_argument("--side-effects-checked", action="store_true")
+    claim = resume.add_mutually_exclusive_group()
+    claim.add_argument("--claim", type=nonempty)
+    claim.add_argument("--release-token", type=nonempty)
+    resume.add_argument("--host-approved", action="store_true")
+    replace = resume.add_mutually_exclusive_group()
+    replace.add_argument("--replace-token", type=nonempty)
+    replace.add_argument("--replace-owner", type=nonempty)
+    codex = command("codex-turn", codex_turn, "dispatch", writes=False, turn=True)
+    codex.add_argument("--host-approved", action="store_true")
+    codex.add_argument("--brief-file", type=Path)
+    codex.add_argument("--verify-command", type=nonempty, action="append", default=[])
+    codex.add_argument("--token", type=nonempty)
+    command("codex-reconcile", codex_reconcile, "dispatch", writes=False, turn=True).add_argument(
+        "--token", type=nonempty)
     worktree_options(command("register", register, "dispatch", writes=False, turn=True), required=True)
     start = command("started", started, "dispatch", writes=False, turn=True)
     start.add_argument("--runtime", type=nonempty, help="required for a running turn")
     start.add_argument("--session", type=nonempty, help="may be recovered by itself after the turn ends")
     start.add_argument("--unresumable", action="store_true")
+    start.add_argument("--token", type=nonempty)
     worktree_options(start)
     command("turn-ended", turn_ended, "dispatch", turn=True)
     exit_command = command("exited", exited, "dispatch", turn=True)
     exit_command.add_argument("--code", type=int, required=True)
+    exit_command.add_argument("--token", type=nonempty)
+    exit_command.add_argument("--host-evidence", action="store_true")
     exit_flags = exit_command.add_mutually_exclusive_group()
     exit_flags.add_argument("--start-failed", action="store_true")
     exit_flags.add_argument("--stopped", action="store_true")
@@ -920,6 +1171,7 @@ def main(argv=None):
     try:
         repo_common_dir = common_dir() if args.command == "init" else None
         path = database_path(args, repo_common_dir)
+        args.db_path = path
         with closing(connect(path, repo_common_dir)) as db:
             if args.command == "init":
                 result = {"db": str(path), "schema_version": SCHEMA_VERSION,

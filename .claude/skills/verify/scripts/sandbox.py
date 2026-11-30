@@ -25,6 +25,7 @@ GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 FILE = "README.md"
 V4_REVISION = "c94b299"
 V5_REVISION = "a0c2f88"
+V6_REVISION = "1d7ac51"
 
 
 class Sandbox:
@@ -35,7 +36,7 @@ class Sandbox:
         self.worker = root / "worker"
         self.db = root / "state.db"
         self.manifest = root / "sandbox.json"
-        self.env = GIT_ENV.copy()
+        self.env = dict(GIT_ENV, TEAM_UP_DB=str(self.db))
 
     @classmethod
     def open(cls, path):
@@ -731,11 +732,53 @@ def migrate_v6(box, run):
             for key, passed in migrate_legacy_db(box, version, revision).items()}
 
 
+def migrate_v7(box, run):
+    return migrate_legacy_db(box, 6, V6_REVISION)
+
+
+def sqlite_backup(source, target):
+    with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(target)) as backup:
+        db.backup(backup)
+
+
+def sqlite_snapshot(path):
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute("PRAGMA user_version").fetchone()[0], list(db.iterdump())
+
+
+def v7_migration_guards(box, legacy, legacy_db, old_run, dispatch):
+    before = sqlite_snapshot(legacy_db)
+    backup = legacy_db.with_name("backup.db")
+    corrupt = legacy_db.with_name("corrupt.db")
+    sqlite_backup(legacy_db, backup)
+    sqlite_backup(legacy_db, corrupt)
+    with closing(sqlite3.connect(corrupt)) as db, db:
+        db.execute("UPDATE messages SET dispatch_id = 987 WHERE dispatch_id = ?", (dispatch,))
+    corrupt_before = sqlite_snapshot(corrupt)
+    blocked = box.command(PYTHON, SCRIPT, "--db", corrupt, "init", allowed=(1,))
+    with closing(sqlite3.connect(backup)) as db, db:
+        db.execute("UPDATE dispatches SET phase = 'running' WHERE id = ?", (dispatch,))
+    active_before = sqlite_snapshot(backup)
+    active = box.command(PYTHON, SCRIPT, "--db", backup, "init", allowed=(1,))
+    active_unchanged = sqlite_snapshot(backup) == active_before
+    with closing(sqlite3.connect(backup)) as db, db:
+        db.execute("UPDATE dispatches SET phase = 'waiting' WHERE id = ?", (dispatch,))
+    restored = box.command(PYTHON, legacy, "--db", backup, "status", old_run)
+    return {
+        "foreign_key_error_rolls_back_entire_upgrade": "foreign key check failed" in blocked.stderr
+        and sqlite_snapshot(corrupt) == corrupt_before,
+        "active_v6_db_requires_reconciliation": "reconcile active v6 workers" in active.stderr
+        and active_unchanged,
+        "legacy_cli_opens_preserved_backup": sqlite_snapshot(backup) == before
+        and json.loads(restored.stdout)["dispatches"][-1]["phase"] == "waiting",
+    }
+
+
 def migrate_legacy_db(box, version, revision):
     legacy_dir = box.root / f"v{version}"
     legacy_dir.mkdir()
     scripts = [SCRIPT.name]
-    if version == 5:
+    if version >= 5:
         scripts.extend(("team_up_board.py", "team_up_db.py", "team_up_pr.py"))
     for name in scripts:
         path = SCRIPT.with_name(name).relative_to(SOURCE)
@@ -747,19 +790,43 @@ def migrate_legacy_db(box, version, revision):
         return json.loads(box.command(PYTHON, legacy_script, "--db", legacy_db, *args, cwd=cwd).stdout)
 
     legacy_init = legacy("init")
-    old_run = legacy("run-create", "--goal", f"Preserve this v{version} run", "--slots", 1, "--base", "main")["id"]
+    slots = ("--claude-slots", 3) if version == 6 else ()
+    old_run = legacy("run-create", "--goal", f"Preserve this v{version} run", "--slots", 1,
+                     "--base", "main", *slots)["id"]
     task = legacy("task-create", old_run, "--worker", "codex", "--goal", "Preserve this task",
                   "--scope", "read-only", "--evidence", "Full result")["id"]
-    dispatch = legacy("reserve", old_run, "--task", task, "--worktree", box.worker, "--branch", "worker")["id"]
+    placement = ("--worktree", box.worker, "--branch", "worker")
+    if version == 6:
+        pr_task = legacy("task-create", old_run, "--worker", "codex", "--goal", "완료한 PR 보존",
+                         "--scope", "read-only", "--evidence", "검증 결과")["id"]
+        pr_dispatch = legacy("reserve", old_run, "--task", pr_task)["id"]
+        legacy("begin", pr_dispatch)
+        report = {"status": "success", "result": "이관용 완료 기록", "changed_code": False,
+                  "verification": [{"command": "true", "exit_code": 0, "location": "일회용"}]}
+        legacy("done", pr_dispatch, "--turn", 1, "--evidence", json.dumps(report))
+        legacy("exited", pr_dispatch, "--turn", 1, "--code", 0)
+        legacy("delivered", pr_dispatch)
+        fake_github(box, 41)
+        legacy("pr-open", pr_dispatch, "--number", 41, "--policy", "hold")
+        original = legacy("reserve", old_run, "--task", task)["id"]
+        legacy("begin", original)
+        legacy("exited", original, "--turn", 1, "--code", 127, "--start-failed")
+        dispatch = legacy("retry", original, *placement)["id"]
+        legacy("note", old_run, "v6 이관 확인")
+    else:
+        dispatch = legacy("reserve", old_run, "--task", task, *placement)["id"]
     session = f"v{version}-fixture:{dispatch}"
     legacy("begin", dispatch)
     legacy("started", dispatch, "--turn", 1, "--runtime", session, "--session", session)
+    if version == 6:
+        legacy("progress", dispatch, "--turn", 1, "--step", "1/2", "v6 진행 상태")
     question = legacy("record", dispatch, "--turn", 1, "Keep this question?", cwd=box.worker)["id"]
     legacy("turn-ended", dispatch, "--turn", 1)
     legacy("exited", dispatch, "--turn", 1, "--code", 0)
     if version == 5:
         legacy("note", old_run, "Keep this v5 note")
     before = legacy("status", old_run)
+    extra = v7_migration_guards(box, legacy_script, legacy_db, old_run, dispatch) if version == 6 else {}
 
     def migrated(*args, **kwargs):
         return box.command(PYTHON, SCRIPT, "--db", legacy_db, *args, **kwargs)
@@ -767,6 +834,11 @@ def migrate_legacy_db(box, version, revision):
     denied = migrated("status", old_run, allowed=(0, 1))
     init = json.loads(migrated("init").stdout)
     after = json.loads(migrated("status", old_run).stdout)
+    if version == 6:
+        rejected = box.command(PYTHON, legacy_script, "--db", legacy_db, "status", old_run, allowed=(1,))
+        extra["old_binary_rejects_upgraded_db"] = "schema version 7" in rejected.stderr
+        extra["retry_and_pr_links_preserved"] = (after["dispatches"][-1]["retry_of"] == original
+                                                 and after["pull_requests"][0]["dispatch_id"] == pr_dispatch)
     note = json.loads(migrated("note", old_run, "A new note on the preserved Run").stdout)
     migrated("answer", question, "Yes")
     resumed = json.loads(migrated("begin", dispatch).stdout)
@@ -778,6 +850,9 @@ def migrate_legacy_db(box, version, revision):
     with closing(sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)) as db:
         integrity = db.execute("PRAGMA integrity_check").fetchall()
         foreign_keys = db.execute("PRAGMA foreign_key_check").fetchall()
+        if version == 6:
+            indexes = {row[1] for row in db.execute("PRAGMA index_list(dispatches)")}
+            extra["dispatch_indexes_preserved"] = {"one_open_task", "one_open_worktree", "worktree_history"} <= indexes
     box.save(f"migration-v{version}.json", {"legacy_init": legacy_init, "before": before, "after": after,
                                            "init": init, "repeat_init": repeated, "resumed": resumed,
                                            "before_repeat": before_repeat, "after_repeat": after_repeat,
@@ -790,21 +865,32 @@ def migrate_legacy_db(box, version, revision):
     return {
         "init_required": legacy_init["schema_version"] == version and denied.returncode == 1
         and "run init" in denied.stderr,
-        "in_place_upgrade_is_idempotent": init["schema_version"] == 6 and init["db"] == legacy_init["db"]
+        "in_place_upgrade_is_idempotent": init["schema_version"] == 7 and init["db"] == legacy_init["db"]
         and init == repeated and before_repeat == after_repeat and integrity == [("ok",)] and foreign_keys == [],
         "history_and_defaults_preserved": preserved
         and {key: after["run"][key] for key in before["run"]} == before["run"]
-        and after["run"]["claude_slots"] == 2
+        and after["run"]["claude_slots"] == (3 if version == 6 else 2)
+        and after["run"]["auto_continue"] == 0 and after["resume_attempts"] == []
         and after["run"]["notes_version"] == before["run"].get("notes_version", 0)
         and after["notes"] == before.get("notes", []) and after["pull_requests"] == before.get("pull_requests", [])
-        and (version == 5 or all(after["dispatches"][0][key] is None for key in
+        and (version >= 5 or all(after["dispatches"][0][key] is None for key in
                                 ("notes_version", "progress_text", "progress_step", "progress_total", "progress_at"))),
         "cursor_task_created": cursor["worker"] == "cursor" and cursor["run_id"] == old_run,
         "dispatch_resumes_with_notes": resumed["id"] == dispatch and resumed["session"] == session
         and resumed["turn"] == 2
         and resumed["notes"] == "\n\n".join([note["text"], *(item["text"] for item in reversed(after["notes"]))])
         and resumed["notes_version"] == note["notes_version"] and resumed["messages"][0]["answer"] == "Yes",
+        **extra,
     }
+
+
+def resume_same(box, run):
+    tests = SCRIPT.parent / "tests"
+    box.env["VERIFY_TEAM_UP_RESUME_EVIDENCE"] = str(box.evidence)
+    result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_resume.py",
+                         allowed=(0, 1))
+    return {"resume_cli_cases_passed": result.returncode == 0,
+            "case_evidence_written": any(box.evidence.glob("test_*.json"))}
 
 
 JOURNEYS = {
@@ -819,6 +905,8 @@ JOURNEYS = {
     "board-html": (html_board, 1),
     "pr-follow-up": (pr_follow_up, 1),
     "migration-v6": (migrate_v6, 1),
+    "migration-v7": (migrate_v7, 1),
+    "resume-same": (resume_same, 1),
     "cursor-claude-cap": (cursor_claude_cap, 4),
 }
 

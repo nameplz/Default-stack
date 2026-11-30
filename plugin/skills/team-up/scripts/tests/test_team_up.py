@@ -190,7 +190,7 @@ class TeamUpTest(unittest.TestCase):
 
     def make_legacy_agy(self, task):
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
             db.execute("UPDATE tasks SET worker = 'agy' WHERE id = ?", (task,))
 
     def assert_legacy_execution_rejected(self, *args, error="worker 'agy' is not supported for new work"):
@@ -500,7 +500,7 @@ class TeamUpTest(unittest.TestCase):
     def test_only_init_creates_or_changes_journal(self):
         self.invoke("run-create", "--goal", "Run", "--slots", 1, expected=1)
         self.assertFalse(self.db.exists())
-        self.assertEqual(self.invoke("init")["schema_version"], 6)
+        self.assertEqual(self.invoke("init")["schema_version"], 7)
         with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
@@ -695,12 +695,12 @@ class TeamUpTest(unittest.TestCase):
         upgraded_rows = []
         for line in original_rows:
             if line.startswith('INSERT INTO "runs"'):
-                line = line[:-2] + (",0" if version < 5 else "") + ",2);"
+                line = line[:-2] + (",0" if version < 5 else "") + ",2,0);"
             elif version < 5 and line.startswith('INSERT INTO "dispatches"'):
                 line = line[:-2] + ",NULL,NULL,NULL,NULL,NULL);"
             upgraded_rows.append(line)
 
-        self.assertEqual(self.invoke("init")["schema_version"], 6)
+        self.assertEqual(self.invoke("init")["schema_version"], 7)
         status = self.invoke("status", 7)
         self.assertEqual(status["run"]["claude_slots"], 2)
         self.assertEqual(status["run"]["notes_version"], int(version == 5))
@@ -710,7 +710,7 @@ class TeamUpTest(unittest.TestCase):
         for field in ("progress_text", "progress_step", "progress_total", "progress_at"):
             self.assertIsNone(status["dispatches"][0][field])
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertIn("tasks_run", [row[1] for row in db.execute("PRAGMA index_list(tasks)")])
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
@@ -727,7 +727,7 @@ class TeamUpTest(unittest.TestCase):
             expected=2,
         )
         self.assertIn("invalid choice: 'agy'", result.stderr)
-        self.assertEqual(self.invoke("init")["schema_version"], 6)
+        self.assertEqual(self.invoke("init")["schema_version"], 7)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
         self.assertEqual(self.invoke("note", 7, "Use the existing checklist")["notes_version"],
