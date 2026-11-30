@@ -134,10 +134,10 @@ def reserve_auto(db, dispatch, report):
 
 def auto_budget(db, dispatch_id):
     return db.execute(
-        """SELECT count(authorized_at),
-           count(CASE WHEN trigger = 'usage-limit' THEN authorized_at END),
-           count(CASE WHEN trigger = 'normal-incomplete' THEN authorized_at END), min(deadline)
-           FROM resume_attempts WHERE dispatch_id = ? AND mode = 'auto'""",
+        """SELECT count(CASE WHEN mode = 'auto' THEN authorized_at END),
+           count(CASE WHEN mode = 'auto' AND trigger = 'usage-limit' THEN authorized_at END),
+           count(CASE WHEN mode = 'auto' AND trigger = 'normal-incomplete' THEN authorized_at END), min(deadline)
+           FROM resume_attempts WHERE dispatch_id = ?""",
         (dispatch_id,),
     ).fetchone()
 
@@ -396,13 +396,26 @@ def reserve_or_claim(db, dispatch, args, db_path):
         if dispatch["phase"] != "closed" or dispatch["outcome"] != "incomplete":
             raise StateError("resume requires a closed, incomplete turn")
         validate_source(db, dispatch, db_path, args.confirmed_head)
-        db.execute(
+        reservation = db.execute(
             """INSERT INTO resume_attempts (dispatch_id, from_turn, next_turn, trigger, mode, resume_after,
             state, session, worktree, branch, confirmed_head, action_reason)
-            VALUES (?, ?, ?, 'normal-incomplete', 'manual', ?, 'pending', ?, ?, ?, ?, 'host-approval-required')""",
+            VALUES (?, ?, ?, 'normal-incomplete', 'manual', ?, 'pending', ?, ?, ?, ?, 'host-approval-required')
+            ON CONFLICT (dispatch_id, from_turn) DO UPDATE SET
+                trigger = excluded.trigger, mode = excluded.mode,
+                resume_after = min(excluded.resume_after, coalesce(resume_attempts.deadline, excluded.resume_after)),
+                state = excluded.state, session = excluded.session, worktree = excluded.worktree,
+                branch = excluded.branch, confirmed_head = excluded.confirmed_head,
+                action_reason = excluded.action_reason, claim_token = NULL, claim_owner = NULL,
+                claimed_at = NULL, evidence_dir = NULL, cancelled_at = NULL, takeover_requested_at = NULL,
+                runtime_identity = NULL, exited_at = NULL
+            WHERE resume_attempts.state IN ('expired', 'failed') AND resume_attempts.authorized_at IS NULL""",
             (dispatch["id"], args.turn, args.turn + 1, int(time.time()), dispatch["session"],
              dispatch["worktree"], dispatch["branch"], args.confirmed_head),
         )
+        if not reservation.rowcount:
+            raise StateError("an existing resume attempt cannot be replaced")
+        db.execute("DELETE FROM usage_limit_reservations WHERE dispatch_id = ? AND from_turn = ?",
+                   (dispatch["id"], args.turn))
         db.execute("UPDATE dispatches SET phase = 'resume-pending' WHERE id = ?", (dispatch["id"],))
         dispatch_event(db, dispatch, "resume-reserved", next_turn=args.turn + 1)
         return {"phase": "resume-pending", "from_turn": args.turn, "next_turn": args.turn + 1}
@@ -453,7 +466,8 @@ def validate_reservation(db, dispatch, attempt, db_path):
         raise InvalidResume("the usage-limit reservation expired", "resume-window-expired")
     if usage and attempt["resume_after"] > now:
         raise StateError("the usage-limit reservation is not due")
-    if attempt["resume_after"] > now or (attempt["deadline"] is not None and now >= attempt["deadline"]):
+    deadline = attempt["deadline"] if attempt["mode"] == "auto" else None
+    if attempt["resume_after"] > now or (deadline is not None and now >= deadline):
         raise InvalidResume("the reservation is outside its launch window")
     try:
         validate_source(db, dispatch, db_path, attempt["confirmed_head"], attempt["mode"], attempt["trigger"])

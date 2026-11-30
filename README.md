@@ -140,6 +140,8 @@ Same-session resume stays manual until you opt in. On an active Codex CLI coordi
 
 Usage-limit resume reserves a worker only for a confirmed limit, and only on a Run created with `--auto-continue`. No worker has that automatic reservation enabled. The limits are in [worker usage limits](plugin/references/team-up.md#워커-사용-한도).
 
+자동 재개 Run에서 일반 stderr 경고가 있어도 성공한 미완료 턴은 예약할 수 있다. 다른 Dispatch가 끝나 Run 슬롯이 비면 `wait`가 반환한다. 시작 허가 전에 예약이 만료되거나 실패한 Codex 턴은 `resume-same`으로 다시 예약할 수 있다. 호스트 래퍼가 끊겼다면 기록된 프로세스가 사라졌음을 확인한 뒤 `exited --stopped`로 턴을 닫을 수 있다. [재개와 종료 복구 절차](plugin/references/team-up.md#codex-워커의-수동-재개)
+
 Run state uses schema v8. Run `init` once on the existing absolute path to migrate a v3, v4, v5, v6, or v7 DB. Pass the same `--db` if you use a custom path. Other commands on one of those DBs ask for `init` first. Before the switch, confirm a running v6 worker has exited with the previous CLI and reconcile its state. Back up the SQLite files, then switch the coordinator and worker CLIs together. To go back, use that backup with the previous CLI. For a v2 or older DB, keep it for Run history and run `init` on a new absolute path.
 
 ## Development

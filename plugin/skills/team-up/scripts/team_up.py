@@ -556,9 +556,19 @@ def worker_reconcile(db, args):
             elif observed and dispatch["phase"] == "running":
                 return exited(db, SimpleNamespace(dispatch=args.dispatch, turn=args.turn, code=127, start_failed=True,
                                stopped=False, host_evidence=False, token=None, db_path=args.db_path))
-        elif idle and attempt and attempt["state"] in ("authorized", "started"):
-            db.execute("""UPDATE resume_attempts SET action_reason = 'runtime-unconfirmed'
-                       WHERE dispatch_id = ? AND from_turn = ?""", (dispatch["id"], attempt["from_turn"]))
+        elif idle and dispatch["phase"] in ("running", "turn-ended"):
+            reason = "runtime-unconfirmed"
+            if attempt and attempt["state"] in ("authorized", "started"):
+                db.execute("""UPDATE resume_attempts SET action_reason = ?
+                           WHERE dispatch_id = ? AND from_turn = ?""",
+                           (reason, dispatch["id"], attempt["from_turn"]))
+            if not db.execute(
+                """SELECT 1 FROM events WHERE run_id = ? AND dispatch_id = ? AND kind = ?
+                   AND json_extract(data, '$.turn') = ? LIMIT 1""",
+                (dispatch["run_id"], dispatch["id"], reason, args.turn),
+            ).fetchone():
+                dispatch_event(db, dispatch, reason, action_reason=reason)
+            return {**brief(db, args.dispatch), "action_reason": reason}
         return brief(db, args.dispatch)
 
 
@@ -659,6 +669,24 @@ def outcome_after_exit(dispatch):
     return "incomplete"
 
 
+def confirm_stopped_runtime(db, dispatch, attempt, path):
+    private_directory(path)
+    with host_lock(path) as idle:
+        runtime = read_json(path, "runtime.json")
+        if not idle or not runtime or (path / "exit.json").exists():
+            raise StateError("wait for confirmed host exit and both output streams to close")
+        pid = runtime["pid"]
+        if type(pid) is not int or pid <= 0:
+            raise StateError("the worker host journal has an invalid PID")
+        for probe in (os.kill, os.killpg):
+            try:
+                probe(pid, 0)
+            except ProcessLookupError:
+                continue
+            raise StateError("the recorded worker PID or process group still exists")
+        reconcile_start(db, dispatch, attempt, runtime)
+
+
 def exited(db, args):
     dispatch = dispatch_row(db, args.dispatch)
     worker = task_row(db, dispatch["task_id"])["worker"]
@@ -691,7 +719,12 @@ def exited(db, args):
     elif saved is not None or attempt is not None or (path / "launching.json").exists() and not (
         args.start_failed and (read_json(path, "exit.json") or {}).get("created") is False
     ):
-        raise StateError("this worker turn requires the structured host exit report")
+        if saved is not None or not args.stopped or not (dispatch["stop_requested"] or dispatch["taken_over"]):
+            raise StateError("this worker turn requires the structured host exit report")
+        if dispatch["phase"] != "closed":
+            if not path.is_dir():
+                raise StateError("the stopped worker turn has no host journal")
+            confirm_stopped_runtime(db, dispatch, attempt, path)
     if dispatch["phase"] == "closed":
         if dispatch["exit_code"] == args.code:
             return brief(db, args.dispatch)
@@ -959,6 +992,7 @@ def wait(db, args):
     deadline = time.monotonic() + args.timeout
     next_sync = time.monotonic()
     kinds = WAKE_EVENTS + PR_INFO_EVENTS
+    slot_exit = "kind = 'exited' AND json_extract(data, '$.phase') = 'closed'"
     while True:
         if args.sync_prs is not None and time.monotonic() >= next_sync:
             try:
@@ -976,10 +1010,15 @@ def wait(db, args):
                 AND kind IN ({', '.join('?' for _ in WAKE_EVENTS)}) LIMIT 1""",
                 (args.run, cursor, *WAKE_EVENTS),
             ).fetchone()
-            if not expired and (wake or due or time.monotonic() >= deadline):
+            released = run["auto_continue"] and not wake and slots_available(db, run) and db.execute(
+                f"SELECT 1 FROM events WHERE run_id = ? AND id > ? AND {slot_exit} LIMIT 1",
+                (args.run, cursor),
+            ).fetchone()
+            if not expired and (wake or released or due or time.monotonic() >= deadline):
+                include_slot_exit = f"OR ({slot_exit})" if released else ""
                 events = [decode(row, "data") for row in db.execute(
                     f"""SELECT * FROM events WHERE run_id = ? AND id > ?
-                    AND kind IN ({', '.join('?' for _ in kinds)}) ORDER BY id LIMIT 101""",
+                    AND (kind IN ({', '.join('?' for _ in kinds)}) {include_slot_exit}) ORDER BY id LIMIT 101""",
                     (args.run, cursor, *kinds),
                 )]
                 if len(events) > 100:

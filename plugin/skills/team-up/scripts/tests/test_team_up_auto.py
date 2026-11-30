@@ -64,6 +64,8 @@ if mode in ("hold", "hold-fail"):
         time.sleep(.01)
 if mode in ("failure", "stderr", "empty"):
     print("ActionRequiredError: 사용량 한도", file=sys.stderr, flush=True)
+if mode == "warning":
+    print("Warning: 합성 진단", file=sys.stderr, flush=True)
 time.sleep(.08)
 sys.exit(1 if mode in ("failure", "nonzero", "empty", "hold-fail") else 0)
 """
@@ -152,6 +154,133 @@ class AutoHostFixture:
 
 
 class AutoContinueTest(AutoHostFixture, unittest.TestCase):
+    def test_success_with_stderr_warning_can_reserve(self):
+        for worker in ("claude", "codex"):
+            with self.subTest(worker=worker):
+                self.start(worker)
+                self.first("warning")
+                self.assertEqual(self.reconcile()["phase"], "resume-pending")
+                status = self.cli("status", 1)
+                self.assertEqual(status["worker_exits"][0]["usage_limit"]["kind"], "other")
+                self.assertEqual(status["due_resumes"][0]["dispatch_id"], self.dispatch)
+
+    def test_stopped_exit_recovers_host_crash_after_runtime_is_written(self):
+        for turn in (1, 2):
+            with self.subTest(turn=turn):
+                self.start()
+                if turn == 2:
+                    self.first()
+                    self.reconcile()
+                    token = self.claim()["token"]
+                    launch = exit_options = ("--token", token)
+                else:
+                    launch = ("--brief-file", self.brief, "--verify-command", "합성 검증")
+                    exit_options = ()
+                harness = '''
+import os
+from pathlib import Path
+import sys
+
+script = sys.argv.pop(1)
+sys.path.insert(0, str(Path(script).parent))
+import team_up
+team_up.host_terminal = lambda *args: os._exit(90)
+sys.exit(team_up.main())
+'''
+                command, options = self.command("worker-turn", self.dispatch, "--turn", turn,
+                                                "--host-approved", *launch)
+                launcher = subprocess.run([command[0], "-c", harness, *command[1:]], **options, timeout=15)
+                self.assertEqual(launcher.returncode, 90, launcher.stderr)
+                journal = self.state / ".run.db.turns" / f"d{self.dispatch}-t{turn}"
+                runtime = json.loads((journal / "runtime.json").read_text())
+                self.assertFalse((journal / "exit.json").exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(runtime["pid"], 0)
+                unconfirmed = self.reconcile(turn)
+                self.assertEqual(unconfirmed["phase"], "running")
+                task = self.cli("task-create", 1, "--worker", "codex", "--goal", "합성 슬롯",
+                                "--scope", "read-only", "--evidence", "합성 검증")["id"]
+                self.assertFalse(self.cli("reserve", 1, "--task", task))
+                self.cli("stop", self.dispatch)
+                self.cli("exited", self.dispatch, "--turn", turn, "--code", 1, *exit_options, code=1)
+                runtime_file = journal / "runtime.json"
+                runtime_file.write_text(json.dumps({**runtime, "pid": os.getpid()}))
+                try:
+                    error = self.cli("exited", self.dispatch, "--turn", turn, "--code", 1,
+                                     "--stopped", *exit_options, code=1)
+                    self.assertIn("still exists", error)
+                finally:
+                    runtime_file.write_text(json.dumps(runtime))
+                self.assertEqual(self.reconcile(turn)["phase"], "running")
+                finished = self.cli("exited", self.dispatch, "--turn", turn, "--code", 1,
+                                    "--stopped", *exit_options)
+                self.assertEqual((finished["phase"], finished["outcome"]), ("closed", "stopped"))
+                self.assertEqual(unconfirmed["action_reason"], "runtime-unconfirmed")
+                self.assertEqual(self.cli("exited", self.dispatch, "--turn", turn, "--code", 1,
+                                          "--stopped", *exit_options)["phase"], "closed")
+                self.assertTrue(self.cli("reserve", 1, "--task", task))
+
+    def test_manual_resume_reuses_expired_or_failed_reservation(self):
+        for state in ("expired", "failed"):
+            with self.subTest(state=state):
+                self.start()
+                self.first()
+                self.reconcile()
+                if state == "expired":
+                    old_token = self.claim()["token"]
+                    with sqlite3.connect(self.db) as db:
+                        db.execute("UPDATE resume_attempts SET resume_after = 0, deadline = 1")
+                else:
+                    old_token = None
+                    self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                             "commit", "--allow-empty", "-qm", "합성 HEAD 변경", cwd=self.root / "worker")
+                    self.claim(code=1)
+                    self.git("reset", "--hard", self.head, cwd=self.root / "worker")
+                self.assertEqual(self.cli("status", 1)["resume_attempts"][0]["state"], state)
+                reserved = self.cli("resume-same", self.dispatch, "--turn", 1, "--confirmed-head", self.head,
+                                    "--side-effects-checked")
+                self.assertEqual(reserved["phase"], "resume-pending")
+                token = self.cli("resume-same", self.dispatch, "--turn", 1, "--claim", "manual",
+                                 "--host-approved")["token"]
+                if old_token:
+                    self.cli("worker-turn", self.dispatch, "--turn", 2, "--token", old_token,
+                             "--host-approved", code=1)
+                self.host(2, "--token", token)
+                resumed = self.reconcile(2)
+                self.assertEqual(resumed["session"], THREAD)
+                if state == "expired":
+                    self.assertEqual(resumed["phase"], "closed")
+                self.assertEqual(len(self.calls()), 2)
+                self.assertTrue(self.calls()[1]["same_session"])
+
+    def test_wait_returns_when_another_dispatch_releases_auto_run_slot(self):
+        for auto in (True, False):
+            with self.subTest(auto=auto):
+                self.start(auto=auto, slots=2)
+                other = self.add_worker("codex", "other")
+                current = self.cli("wait", 1, "--timeout", 0)
+                self.cli("ack", 1, current["cursor"])
+                command, options = self.command("wait", 1, "--timeout", 3600)
+                with subprocess.Popen(command, **options) as waiter:
+                    try:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            waiter.communicate(timeout=.25)
+                        self.cli("exited", other, "--turn", 1, "--code", 0)
+                        if auto:
+                            stdout, stderr = waiter.communicate(timeout=3)
+                            self.assertEqual(waiter.returncode, 0, stderr)
+                            result = json.loads(stdout)
+                            self.assertEqual(result["due_resumes"], [])
+                            self.assertEqual([(event["kind"], event["dispatch_id"]) for event in result["events"]],
+                                             [("exited", other)])
+                        else:
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                waiter.communicate(timeout=.4)
+                    finally:
+                        if waiter.poll() is None:
+                            waiter.kill()
+                            waiter.communicate()
+
     def test_normal_worker_twice_exits_and_resumes_once_after_ack(self):
         for worker in ("claude", "codex", "cursor"):
             with self.subTest(worker=worker):
