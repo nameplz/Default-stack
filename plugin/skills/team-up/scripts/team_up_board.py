@@ -15,7 +15,7 @@ from team_up_db import (
     transaction,
 )
 from team_up_pr import PR_FIX_LIMIT, pr_conflict
-from team_up_resume import codex_exit_status, resume_status
+from team_up_resume import worker_exit_status, due_resumes, resume_status
 
 
 BOARD_GROUPS = (
@@ -111,7 +111,7 @@ def board_pr(pr):
     return "merging", f"{number} {detail}"
 
 
-def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr, now, resume=None):
+def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr, now, resume=None, due=False):
     """Return (group, fact, details) for one task; the first matching group wins."""
     latest = dispatches[-1] if dispatches else None
     if resume is not None:
@@ -120,11 +120,17 @@ def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr,
         details = {"phase": phase, "resume_after": resume["resume_after"], "resume_state": resume["state"],
                    "action_reason": reason}
         if phase == "resume-pending":
-            return "needs_user", "재개 호스트 승인 필요", details
-        if reason in ("runtime-unconfirmed", "confirm-shutdown", "worker-not-created", "resume-context-changed"):
+            if reason == "host-approval-required":
+                return "needs_user", "재개 호스트 승인 필요", details
+            if reason == "side-effects-unconfirmed":
+                return "needs_user", "직전 턴의 외부 작업 확인 필요", details
+            return "in_progress", "자동 재개 준비" if due else "자동 재개 슬롯 대기", details
+        if reason in ("runtime-unconfirmed", "confirm-shutdown", "worker-not-created", "resume-context-changed",
+                      "resume-window-expired"):
             fact = {"runtime-unconfirmed": "재개 프로세스 확인 필요", "confirm-shutdown": "재개 종료 확인 대기",
                     "worker-not-created": "재개 워커 생성 실패",
-                    "resume-context-changed": "재개 세션·작업 환경 확인 필요"}[reason]
+                    "resume-context-changed": "재개 세션·작업 환경 확인 필요",
+                    "resume-window-expired": "자동 재개 기한 만료"}[reason]
             return "needs_user", fact, details
         if phase == "resume-starting":
             return "in_progress", "재개 시작 확인 중", details
@@ -226,7 +232,8 @@ def board(db, args, *, include_slots=False):
             WHERE t.run_id = ? AND p.state = 'OPEN'""", (args.run,)
         )}
         resumes = {item["dispatch_id"]: item for item in resume_status(db, args.run)}
-        host_exits = {(item["dispatch_id"], item["turn"]): item for item in codex_exit_status(db, args.run)}
+        due = {item["dispatch_id"] for item in due_resumes(db, run)}
+        host_exits = {(item["dispatch_id"], item["turn"]): item for item in worker_exit_status(db, args.run)}
     groups = {key: [] for key, _ in BOARD_GROUPS}
     for task in tasks:
         history = dispatches.get(task["id"], [])
@@ -234,13 +241,16 @@ def board(db, args, *, include_slots=False):
         group, fact, details = board_entry(
             task, history, dependencies.get(task["id"], []), dependents.get(task["id"], []),
             gates.get(task["id"], []), messages, prs.get(task["id"]), now,
-            resumes.get(latest["id"]) if latest else None,
+            resumes.get(latest["id"]) if latest else None, bool(latest and latest["id"] in due),
         )
         if latest and latest["phase"] == "closed" and latest["outcome"] == "failure":
             host_exit = host_exits.get((latest["id"], latest["turn"]))
             if host_exit and host_exit["terminal"] == "approval-blocked":
                 group, fact = "needs_user", "호스트 승인 확인 필요"
                 details["action_reason"] = host_exit["terminal"]
+        if latest and latest["evidence"] and latest["exit_code"] not in (0, None):
+            details["exit_code"] = latest["exit_code"]
+            fact += f" · 호스트 종료 {latest['exit_code']}"
         if latest and latest["phase"] == "running" and details.get("phase") != "resume-starting":
             last_update = max(filter(None, (latest["heartbeat_at"], latest["progress_at"])), default=None)
             details.update({key: latest[key] for key in

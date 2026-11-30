@@ -1,0 +1,46 @@
+{
+  "codex": {
+    "normal": [
+      {"type":"thread.started","thread_id":"SESSION"},
+      {"type":"turn.started"},
+      {"type":"item.completed","item":{"type":"agent_message","text":"error: permission denied"}},
+      {"type":"turn.completed"}
+    ],
+    "failure": [
+      {"type":"thread.started","thread_id":"SESSION"},
+      {"type":"turn.started"},
+      {"type":"error","message":"사용량 한도"},
+      {"type":"turn.failed","error":{"message":"사용량 한도"}}
+    ],
+    "denial": {"type":"permission.denied"},
+    "intermediate": {"type":"error","message":"일시 오류"}
+  },
+  "claude": {
+    "normal": [
+      {"type":"system","subtype":"init","session_id":"SESSION"},
+      {"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"},"session_id":"SESSION"},
+      {"type":"result","subtype":"success","is_error":false,"permission_denials":[],"session_id":"SESSION"}
+    ],
+    "failure": [
+      {"type":"system","subtype":"init","session_id":"SESSION"},
+      {"type":"rate_limit_event","rate_limit_info":{"status":"rejected"},"session_id":"SESSION"},
+      {"type":"assistant","is_api_error_message":true,"session_id":"SESSION"},
+      {"type":"result","subtype":"success","is_error":true,"permission_denials":[],"session_id":"SESSION"}
+    ],
+    "denial": {"type":"system","subtype":"permission_denied","session_id":"SESSION"},
+    "intermediate": {"type":"system","subtype":"api_retry","session_id":"SESSION"}
+  },
+  "cursor": {
+    "normal": [
+      {"type":"system","subtype":"init","session_id":"SESSION"},
+      {"type":"assistant","session_id":"SESSION"},
+      {"type":"result","subtype":"success","is_error":false,"session_id":"SESSION"}
+    ],
+    "failure": [
+      {"type":"system","subtype":"init","session_id":"SESSION"},
+      {"type":"error","session_id":"SESSION"}
+    ],
+    "denial": {"type":"tool_call","subtype":"completed","tool_call":{"shellToolCall":{"result":{"rejected":{"reason":""}}}},"session_id":"SESSION"},
+    "intermediate": {"type":"error","session_id":"SESSION"}
+  }
+}

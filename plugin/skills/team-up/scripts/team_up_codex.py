@@ -19,7 +19,7 @@ from team_up_db import StateError, timestamp
 
 def require_host_approval(args):
     if not args.host_approved or os.environ.get("CODEX_SANDBOX"):
-        raise StateError("run the Codex host launcher through the approved shell action")
+        raise StateError("run the host launcher through the approved Codex shell action")
 
 
 def turn_directory(db_path, dispatch_id, turn):
@@ -161,9 +161,10 @@ def resume_brief(brief, db_path, script, python, checks):
     return {"prompt": "\n".join(lines) + "\n", "message_ids": [m["id"] for m in instructions]}
 
 
-def read_terminal(path):
+def read_terminal(path, strict=False):
     session = terminal = None
     turns = 0
+    failed = False
     try:
         with (path / "stdout.jsonl").open(encoding="utf-8") as file:
             for line in file:
@@ -183,10 +184,14 @@ def read_terminal(path):
                     if not session or turns != 1 or terminal:
                         return session, "invalid-output"
                     terminal = kind
+                elif kind == "error":
+                    failed = True
                 elif kind in ("approval.required", "permission.denied"):
                     return session, "approval-blocked"
     except (ValueError, UnicodeError, TypeError, KeyError):
         return session, "invalid-output"
+    if strict and failed and terminal == "turn.completed":
+        return session, "worker-error"
     return session, terminal if terminal and turns == 1 else "invalid-output"
 
 
@@ -194,7 +199,7 @@ def process_identity(process):
     started = subprocess.run(["ps", "-p", str(process.pid), "-o", "lstart="],
                              capture_output=True, text=True, check=False).stdout.strip()
     if not started:
-        raise StateError("could not record the Codex process start identity")
+        raise StateError("could not record the worker process start identity")
     return {"pid": process.pid, "started": started}
 
 
@@ -208,7 +213,7 @@ def drain(stream, target, errors):
         errors.append(exc)
 
 
-def run_worker(path, command, cwd, prompt, db_path, stopped):
+def run_worker(path, command, cwd, prompt, db_path, stopped, terminal_reader=read_terminal):
     save_json(path, "launching.json", {"at": timestamp()})
     env = dict(os.environ, TEAM_UP_DB=str(db_path))
     with tempfile.TemporaryFile(dir=path) as stdin:
@@ -244,12 +249,12 @@ def run_worker(path, command, cwd, prompt, db_path, stopped):
                 reader.join()
             if errors:
                 raise errors[0]
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, OSError, StateError):
             if worker.poll() is None:
                 with suppress(ProcessLookupError):
                     os.killpg(worker.pid, signal.SIGTERM)
             raise
-    session, terminal = read_terminal(path)
+    session, terminal = terminal_reader(path)
     save_json(path, "exit.json", {"created": True, "code": worker.returncode, "streams_eof": True,
                                  "identity": identity, "session": session, "terminal": terminal,
                                  "observed_at": timestamp()})
