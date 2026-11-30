@@ -24,6 +24,7 @@ GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith
 GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 FILE = "README.md"
 V4_REVISION = "c94b299"
+V5_REVISION = "a0c2f88"
 
 
 class Sandbox:
@@ -696,25 +697,68 @@ def pr_follow_up(box, run):
     }
 
 
-def migrate_v4(box, run):
-    legacy_script = box.root / "team_up_v4.py"
-    legacy_script.write_text(box.git("show", f"{V4_REVISION}:{SCRIPT.relative_to(SOURCE)}"))
-    legacy_db = box.root / "legacy.db"
+def cursor_claude_cap(box, run):
+    claude = [box.task(run, f"Claude Task {i}", "--worker", "claude") for i in range(1, 4)]
+    cursor = box.task(run, "Cursor Task", "--worker", "cursor")
+    admitted = [box.team("reserve", run)["task_id"] for _ in range(2)]
+    blocked = box.team("reserve", run, "--task", claude[2])
+    dispatch = box.team("reserve", run, "--worktree", box.worker, "--branch", "worker")
+    require(dispatch is not None and dispatch["task_id"] == cursor, "reserve must skip Claude and select Cursor")
+    no_other_work = box.team("reserve", run)
+    box.start(dispatch["id"], 1)
+    board = box.team("board", run, "--json")
+    box.save("cursor-board.json", board)
+    cards = [task for group in board["groups"] for task in group["tasks"]]
+    report_done(box, run, dispatch["id"])
+    final = box.team("status", run)
+    return {
+        "default_cap_blocks_third_claude_with_total_capacity_left":
+        admitted == claude[:2] and blocked is None and no_other_work is None
+        and final["run"]["slots"] == 4 and final["run"]["claude_slots"] == board["claude_slots"] == 2,
+        "cursor_reserved_started_and_completed": any(
+            task["task_id"] == cursor and task["worker"] == "cursor" and task.get("phase") == "running"
+            for task in cards
+        ) and any(
+            row["id"] == dispatch["id"] and row["phase"] == "closed" and row["outcome"] == "success"
+            for row in final["dispatches"]
+        ),
+    }
+
+
+def migrate_v6(box, run):
+    return {f"v{version}_{key}": passed
+            for version, revision in ((4, V4_REVISION), (5, V5_REVISION))
+            for key, passed in migrate_legacy_db(box, version, revision).items()}
+
+
+def migrate_legacy_db(box, version, revision):
+    legacy_dir = box.root / f"v{version}"
+    legacy_dir.mkdir()
+    scripts = [SCRIPT.name]
+    if version == 5:
+        scripts.extend(("team_up_board.py", "team_up_db.py", "team_up_pr.py"))
+    for name in scripts:
+        path = SCRIPT.with_name(name).relative_to(SOURCE)
+        (legacy_dir / name).write_text(box.git("show", f"{revision}:{path}"))
+    legacy_script = legacy_dir / SCRIPT.name
+    legacy_db = legacy_dir / "legacy.db"
 
     def legacy(*args, cwd=None):
         return json.loads(box.command(PYTHON, legacy_script, "--db", legacy_db, *args, cwd=cwd).stdout)
 
     legacy_init = legacy("init")
-    old_run = legacy("run-create", "--goal", "Preserve this v4 run", "--slots", 1, "--base", "main")["id"]
+    old_run = legacy("run-create", "--goal", f"Preserve this v{version} run", "--slots", 1, "--base", "main")["id"]
     task = legacy("task-create", old_run, "--worker", "codex", "--goal", "Preserve this task",
                   "--scope", "read-only", "--evidence", "Full result")["id"]
     dispatch = legacy("reserve", old_run, "--task", task, "--worktree", box.worker, "--branch", "worker")["id"]
-    session = f"v4-fixture:{dispatch}"
+    session = f"v{version}-fixture:{dispatch}"
     legacy("begin", dispatch)
     legacy("started", dispatch, "--turn", 1, "--runtime", session, "--session", session)
     question = legacy("record", dispatch, "--turn", 1, "Keep this question?", cwd=box.worker)["id"]
     legacy("turn-ended", dispatch, "--turn", 1)
     legacy("exited", dispatch, "--turn", 1, "--code", 0)
+    if version == 5:
+        legacy("note", old_run, "Keep this v5 note")
     before = legacy("status", old_run)
 
     def migrated(*args, **kwargs):
@@ -723,37 +767,43 @@ def migrate_v4(box, run):
     denied = migrated("status", old_run, allowed=(0, 1))
     init = json.loads(migrated("init").stdout)
     after = json.loads(migrated("status", old_run).stdout)
-    note = json.loads(migrated("note", old_run, "A v5 note on the preserved Run").stdout)
+    note = json.loads(migrated("note", old_run, "A new note on the preserved Run").stdout)
     migrated("answer", question, "Yes")
     resumed = json.loads(migrated("begin", dispatch).stdout)
     before_repeat = json.loads(migrated("status", old_run).stdout)
     repeated = json.loads(migrated("init").stdout)
     after_repeat = json.loads(migrated("status", old_run).stdout)
+    cursor = json.loads(migrated("task-create", old_run, "--worker", "cursor", "--goal", "Use Cursor",
+                                 "--scope", "read-only", "--evidence", "Full result").stdout)
     with closing(sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)) as db:
         integrity = db.execute("PRAGMA integrity_check").fetchall()
         foreign_keys = db.execute("PRAGMA foreign_key_check").fetchall()
-    box.save("migration.json", {"legacy_init": legacy_init, "before": before, "after": after,
-                                 "init": init, "repeat_init": repeated, "resumed": resumed,
-                                 "before_repeat": before_repeat, "after_repeat": after_repeat,
-                                 "integrity": integrity, "foreign_keys": foreign_keys})
+    box.save(f"migration-v{version}.json", {"legacy_init": legacy_init, "before": before, "after": after,
+                                           "init": init, "repeat_init": repeated, "resumed": resumed,
+                                           "before_repeat": before_repeat, "after_repeat": after_repeat,
+                                           "integrity": integrity, "foreign_keys": foreign_keys})
     preserved = all(
         [{key: row[key] for key in old} for row, old in zip(after[table], before[table])] == before[table]
         and len(after[table]) == len(before[table])
         for table in ("tasks", "dispatches", "messages", "gates", "dependencies", "task_gates")
     )
     return {
-        "init_required_for_v4": legacy_init["schema_version"] == 4 and denied.returncode == 1
+        "init_required": legacy_init["schema_version"] == version and denied.returncode == 1
         and "run init" in denied.stderr,
-        "in_place_v5_upgrade_is_idempotent": init["schema_version"] == 5 and init["db"] == legacy_init["db"]
+        "in_place_upgrade_is_idempotent": init["schema_version"] == 6 and init["db"] == legacy_init["db"]
         and init == repeated and before_repeat == after_repeat and integrity == [("ok",)] and foreign_keys == [],
-        "v4_history_and_v5_defaults": preserved
+        "history_and_defaults_preserved": preserved
         and {key: after["run"][key] for key in before["run"]} == before["run"]
-        and after["run"]["notes_version"] == 0 and after["notes"] == [] and after["pull_requests"] == []
-        and all(after["dispatches"][0][key] is None for key in
-                ("notes_version", "progress_text", "progress_step", "progress_total", "progress_at")),
-        "v4_dispatch_resumes_with_v5_note": resumed["id"] == dispatch and resumed["session"] == session
-        and resumed["turn"] == 2 and resumed["notes"] == note["text"]
-        and resumed["notes_version"] == 1 and resumed["messages"][0]["answer"] == "Yes",
+        and after["run"]["claude_slots"] == 2
+        and after["run"]["notes_version"] == before["run"].get("notes_version", 0)
+        and after["notes"] == before.get("notes", []) and after["pull_requests"] == before.get("pull_requests", [])
+        and (version == 5 or all(after["dispatches"][0][key] is None for key in
+                                ("notes_version", "progress_text", "progress_step", "progress_total", "progress_at"))),
+        "cursor_task_created": cursor["worker"] == "cursor" and cursor["run_id"] == old_run,
+        "dispatch_resumes_with_notes": resumed["id"] == dispatch and resumed["session"] == session
+        and resumed["turn"] == 2
+        and resumed["notes"] == "\n\n".join([note["text"], *(item["text"] for item in reversed(after["notes"]))])
+        and resumed["notes_version"] == note["notes_version"] and resumed["messages"][0]["answer"] == "Yes",
     }
 
 
@@ -768,7 +818,8 @@ JOURNEYS = {
     "progress": (worker_progress, 1),
     "board-html": (html_board, 1),
     "pr-follow-up": (pr_follow_up, 1),
-    "migration-v5": (migrate_v4, 1),
+    "migration-v6": (migrate_v6, 1),
+    "cursor-claude-cap": (cursor_claude_cap, 4),
 }
 
 

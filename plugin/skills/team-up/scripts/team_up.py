@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 try:
     from team_up_db import (
         ACTIVE_WORKERS,
+        DEFAULT_CLAUDE_SLOTS,
         PROGRESS_TEXT_LIMIT,
         RUN_NOTES_LIMIT,
         RUN_NOTES_TRUNCATED,
@@ -66,9 +67,10 @@ finally:
 
 
 def create_run(db, args):
-    run_id = db.execute("INSERT INTO runs(goal, slots, base) VALUES (?, ?, ?)",
-                        (args.goal, args.slots, args.base)).lastrowid
-    event(db, run_id, "run-created", {"goal": args.goal, "slots": args.slots, "base": args.base})
+    run_id = db.execute("INSERT INTO runs(goal, slots, base, claude_slots) VALUES (?, ?, ?, ?)",
+                        (args.goal, args.slots, args.base, args.claude_slots)).lastrowid
+    event(db, run_id, "run-created", {"goal": args.goal, "slots": args.slots, "base": args.base,
+                                      "claude_slots": args.claude_slots})
     return dict(run_row(db, run_id))
 
 
@@ -99,7 +101,7 @@ def brief_notes(db, run_id):
 
 def check_active_worker(worker):
     if worker not in ACTIVE_WORKERS:
-        raise StateError(f"worker {worker!r} is not supported for new work; use claude or codex. "
+        raise StateError(f"worker {worker!r} is not supported for new work; use claude, codex, or cursor. "
                          "Existing records can still be inspected and closed.")
 
 
@@ -168,6 +170,7 @@ READY = f"""
     SELECT t.* FROM tasks t
     WHERE t.run_id = ? AND (? IS NULL OR t.id = ?)
       AND t.worker IN ({', '.join('?' for _ in ACTIVE_WORKERS)})
+      AND (? OR t.worker != 'claude')
       AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id = t.id)
       AND NOT EXISTS (
           SELECT 1 FROM dependencies dep JOIN tasks p ON p.id = dep.prerequisite_id
@@ -186,6 +189,18 @@ READY = f"""
 
 def slot_available(db, run):
     return occupied_slots(db, run["id"]) < run["slots"]
+
+
+def claude_slot_available(db, run):
+    return occupied_slots(db, run["id"], "claude") < run["claude_slots"]
+
+
+def check_dispatch_slots(db, run, worker, *, follow_up=False):
+    if worker == "claude" and not claude_slot_available(db, run):
+        raise StateError("no claude slot is available")
+    if not slot_available(db, run):
+        suffix = " for the follow-up" if follow_up else ""
+        raise StateError(f"no run slot is available{suffix}")
 
 
 def worktree_spec(args):
@@ -225,7 +240,8 @@ def reserve(db, args):
     worktree, branch = worktree_spec(args)
     if not slot_available(db, run):
         return None
-    task = db.execute(READY, (args.run, args.task, args.task, *ACTIVE_WORKERS)).fetchone()
+    task = db.execute(READY, (args.run, args.task, args.task, *ACTIVE_WORKERS,
+                              claude_slot_available(db, run))).fetchone()
     if task is None:
         return None
     return insert_dispatch(db, task, worktree, branch, review_main=args.review_main)
@@ -244,8 +260,7 @@ def retry(db, args):
                        (task["id"],)).fetchone()[0]
     if count >= 3 and not args.override:
         raise StateError("this task reached three failed starts. Use retry --override only on user instruction.")
-    if not slot_available(db, run_row(db, task["run_id"])):
-        raise StateError("no run slot is available")
+    check_dispatch_slots(db, run_row(db, task["run_id"]), task["worker"])
     worktree, branch = worktree_spec(args)
     if previous["review_main"] and worktree is None:
         worktree, branch = previous["worktree"], previous["branch"]
@@ -310,8 +325,8 @@ def begin(db, args):
                          and (pr["checks"] == "failing" or pr_conflict(pr)))
             if fixing_pr and pr["fix_rounds"] >= PR_FIX_LIMIT:
                 raise StateError(f"PR #{pr['number']} reached {PR_FIX_LIMIT} fix rounds; user review is required")
-            if not slot_available(db, run_row(db, dispatch["run_id"])):
-                raise StateError("no run slot is available for the follow-up")
+            check_dispatch_slots(db, run_row(db, dispatch["run_id"]),
+                                 task_row(db, dispatch["task_id"])["worker"], follow_up=True)
             if pr is not None and pr["dispatch_id"] == dispatch["id"] and pr["auto_merge"]:
                 raise StateError(f"disable auto-merge on PR #{pr['number']} and run pr-sync before starting a follow-up")
             check_worktree_claim(db, dispatch["worktree"], args.dispatch)
@@ -811,6 +826,7 @@ def parser():
     run = command("run-create", create_run)
     run.add_argument("--goal", type=nonempty, required=True)
     run.add_argument("--slots", type=positive_int, required=True)
+    run.add_argument("--claude-slots", type=int, choices=(1, 2, 3), default=DEFAULT_CLAUDE_SLOTS)
     run.add_argument("--base", type=nonempty)
     command("note", add_note, "run").add_argument("text", type=nonempty)
 

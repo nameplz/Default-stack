@@ -108,7 +108,7 @@ What you see and control:
 
 Fix turns occupy a worker slot, like first turns.
 
-Run state uses schema v5. Running `init` upgrades a v3 or v4 DB in place (pass the same `--db` if you use a custom path); other commands on an older DB ask for `init` first. v2 and older DBs need a new `--db` path; keep the old DB for its Run history.
+Run state uses schema v6. Run `init` to upgrade a v3, v4, or v5 DB in place. Pass the same `--db` if you use a custom path. Other commands on a v3, v4, or v5 DB ask for `init` first. For v2 and older, use a new `--db` path and keep the old DB for its Run history.
 
 ## Development
 

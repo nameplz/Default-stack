@@ -149,9 +149,9 @@ class TeamUpTest(unittest.TestCase):
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
             cwd=self.cwd, text=True,
         ).strip()
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             schema = V3_SCHEMA
-            if version == 4:
+            if version >= 4:
                 schema = schema.replace("('claude', 'codex')", "('claude', 'codex', 'agy')")
             db.executescript(schema)
             db.execute(f"PRAGMA user_version={version}")
@@ -169,8 +169,17 @@ class TeamUpTest(unittest.TestCase):
                 INSERT INTO messages VALUES (31, 29, 2, 'question', 'Proceed?', 'Yes', 1);
                 INSERT INTO events VALUES (37, 7, 19, 29, 'question', 'recorded', '{}');
             """)
-            if version == 4:
+            if version >= 4:
                 db.execute("UPDATE tasks SET worker = 'agy' WHERE id = 11")
+            if version == 5:
+                db.executescript(runpy.run_path(str(SCRIPT.with_name("team_up_db.py")))["V5_SCHEMA"])
+                db.executescript("""
+                    UPDATE runs SET notes_version = 1 WHERE id = 7;
+                    INSERT INTO run_notes VALUES (13, 7, 'Legacy note', 'recorded');
+                    CREATE INDEX tasks_goal ON tasks(goal);
+                    CREATE TRIGGER tasks_guard_goal BEFORE UPDATE OF goal ON tasks
+                    WHEN NEW.goal = '' BEGIN SELECT RAISE(ABORT, 'expected a goal'); END;
+                """)
             db.execute("INSERT INTO repository VALUES (1, ?)", (str(Path(repo_common_dir).resolve()),))
 
     def task(self, run, goal, *constraints, worker="codex"):
@@ -181,7 +190,7 @@ class TeamUpTest(unittest.TestCase):
 
     def make_legacy_agy(self, task):
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
             db.execute("UPDATE tasks SET worker = 'agy' WHERE id = ?", (task,))
 
     def assert_legacy_execution_rejected(self, *args, error="worker 'agy' is not supported for new work"):
@@ -491,8 +500,8 @@ class TeamUpTest(unittest.TestCase):
     def test_only_init_creates_or_changes_journal(self):
         self.invoke("run-create", "--goal", "Run", "--slots", 1, expected=1)
         self.assertFalse(self.db.exists())
-        self.assertEqual(self.invoke("init")["schema_version"], 5)
-        with sqlite3.connect(self.db) as db:
+        self.assertEqual(self.invoke("init")["schema_version"], 6)
+        with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
 
@@ -502,10 +511,10 @@ class TeamUpTest(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
         self.invoke("init")
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
 
     def test_init_and_status_warn_on_affected_sqlite_versions(self):
@@ -550,7 +559,7 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual(len(ids), workers * tasks_per_worker)
         status = self.invoke("status", run)
         self.assertEqual({task["id"] for task in status["tasks"]}, ids)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             events = db.execute("SELECT kind, task_id FROM events WHERE run_id = ?", (run,)).fetchall()
         self.assertCountEqual(events, [("run-created", None), *(("task-created", task) for task in ids)])
 
@@ -615,41 +624,102 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual(self.invoke("reserve", run, "--task", task)["task_id"], task)
         self.invoke("gate", run, "rollout", "--decision", "reject", expected=1)
 
+    def test_reserve_skips_claude_at_default_cap_and_board_shows_cursor(self):
+        run = self.run_create(slots=5)
+        claude = [self.task(run, f"Claude {i}", worker="claude") for i in range(3)]
+        codex = self.task(run, "Codex")
+        cursor = self.task(run, "Cursor", worker="cursor")
+        self.assertEqual(self.invoke("status", run)["run"]["claude_slots"], 2)
+        for task in claude[:2]:
+            self.assertEqual(self.invoke("reserve", run)["task_id"], task)
+        self.assertIsNone(self.invoke("reserve", run, "--task", claude[2]))
+        for task in (codex, cursor):
+            self.assertEqual(self.invoke("reserve", run)["task_id"], task)
+        self.assertIsNone(self.invoke("reserve", run))
+        board = self.invoke("board", run, "--json")
+        self.assertEqual(board["claude_slots"], 2)
+        cards = [task for group in board["groups"] for task in group["tasks"]]
+        self.assertEqual(next(task["worker"] for task in cards if task["task_id"] == cursor), "cursor")
+
+    def test_run_create_enforces_claude_slot_range(self):
+        for cap in (1, 3):
+            with self.subTest(cap=cap):
+                run = self.run_create(4, "--claude-slots", cap)
+                self.assertEqual(self.invoke("status", run)["run"]["claude_slots"], cap)
+                for i in range(cap + 1):
+                    self.task(run, f"Claude {i}", worker="claude")
+                for _ in range(cap):
+                    self.assertEqual(self.invoke("reserve", run)["task"]["worker"], "claude")
+                self.assertIsNone(self.invoke("reserve", run))
+        for cap in (0, 4):
+            with self.subTest(cap=cap):
+                result = self.invoke("run-create", "--goal", "Run", "--slots", 4,
+                                     "--claude-slots", cap, expected=2)
+                self.assertIn("argument --claude-slots: invalid choice:", result.stderr)
+
+    def test_claude_retry_and_completion_follow_up_wait_for_claude_slot(self):
+        worktree = self.linked_worktree()
+        run = self.run_create(3, "--claude-slots", 1)
+        failed, turn = self.start(run, self.task(run, "Retry Claude", worker="claude"))
+        self.exit_worker(failed, turn, code=1)
+        completed, turn = self.start(run, self.task(run, "Follow up with Claude", worker="claude"),
+                                     "--worktree", worktree, "--branch", "assigned")
+        self.report(completed, turn, changed_code=False)
+        self.exit_worker(completed, turn)
+        self.invoke("instruct", completed, "Check one more thing")
+        busy, busy_turn = self.start(run, self.task(run, "Occupy Claude slot", worker="claude"))
+        for command, dispatch in (("retry", failed), ("begin", completed)):
+            result = self.invoke(command, dispatch, expected=1)
+            self.assertIn("no claude slot is available", result.stderr)
+        self.exit_worker(busy, busy_turn)
+        retried = self.invoke("retry", failed)
+        self.assertEqual(retried["retry_of"], failed)
+        self.exit_worker(retried["id"], self.begin(retried["id"]), "--start-failed", code=1)
+        self.assertEqual(self.begin(completed), turn + 1)
+
     def test_init_upgrades_v3_and_preserves_data_and_foreign_keys(self):
         self.assert_init_upgrades_legacy_db(3)
 
     def test_init_upgrades_v4_and_preserves_data_and_foreign_keys(self):
         self.assert_init_upgrades_legacy_db(4)
 
+    def test_init_upgrades_v5_and_preserves_data_and_foreign_keys(self):
+        self.assert_init_upgrades_legacy_db(5)
+
     def assert_init_upgrades_legacy_db(self, version):
         self.create_legacy_db(version)
         denied = self.invoke("status", 7, expected=1)
         self.assertIn("run init with --db pointing", denied.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             original_rows = [line for line in db.iterdump() if line.startswith("INSERT INTO ")]
         upgraded_rows = []
         for line in original_rows:
             if line.startswith('INSERT INTO "runs"'):
-                line = line[:-2] + ",0);"
-            elif line.startswith('INSERT INTO "dispatches"'):
+                line = line[:-2] + (",0" if version < 5 else "") + ",2);"
+            elif version < 5 and line.startswith('INSERT INTO "dispatches"'):
                 line = line[:-2] + ",NULL,NULL,NULL,NULL,NULL);"
             upgraded_rows.append(line)
 
-        self.assertEqual(self.invoke("init")["schema_version"], 5)
+        self.assertEqual(self.invoke("init")["schema_version"], 6)
         status = self.invoke("status", 7)
-        self.assertEqual(status["run"]["notes_version"], 0)
-        self.assertEqual(status["notes"], [])
+        self.assertEqual(status["run"]["claude_slots"], 2)
+        self.assertEqual(status["run"]["notes_version"], int(version == 5))
+        self.assertEqual([note["text"] for note in status["notes"]], ["Legacy note"] if version == 5 else [])
         self.assertEqual(status["pull_requests"], [])
         self.assertIsNone(status["dispatches"][0]["notes_version"])
         for field in ("progress_text", "progress_step", "progress_total", "progress_at"):
             self.assertIsNone(status["dispatches"][0][field])
-        with sqlite3.connect(self.db) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertIn("tasks_run", [row[1] for row in db.execute("PRAGMA index_list(tasks)")])
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("UPDATE tasks SET worker = 'unknown' WHERE id = 19")
+            if version == 5:
+                self.assertIn("tasks_goal", [row[1] for row in db.execute("PRAGMA index_list(tasks)")])
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "expected a goal"):
+                    db.execute("UPDATE tasks SET goal = '' WHERE id = 19")
 
         result = self.invoke(
             "task-create", 7, "--worker", "agy", "--goal", "Verify",
@@ -657,10 +727,13 @@ class TeamUpTest(unittest.TestCase):
             expected=2,
         )
         self.assertIn("invalid choice: 'agy'", result.stderr)
-        self.assertEqual(self.invoke("init")["schema_version"], 5)
-        with sqlite3.connect(self.db) as db:
+        self.assertEqual(self.invoke("init")["schema_version"], 6)
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
-        self.assertEqual(self.invoke("note", 7, "Use the existing checklist")["notes_version"], 1)
+        self.assertEqual(self.invoke("note", 7, "Use the existing checklist")["notes_version"],
+                         status["run"]["notes_version"] + 1)
+        self.assertEqual(self.invoke("reserve", 7, "--task", self.task(7, "Use Cursor", worker="cursor"))
+                         ["task"]["worker"], "cursor")
 
     def test_note_appends_to_its_run_and_status_lists_notes_in_order(self):
         run = self.run_create()
@@ -872,30 +945,30 @@ class TeamUpTest(unittest.TestCase):
         self.assertIn("schema version 3", result.stderr)
         self.assertIn("run init", result.stderr)
         self.assertIn(str(self.db), result.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_init_rolls_back_v3_upgrade_when_foreign_key_check_fails(self):
         self.create_legacy_db(3)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("UPDATE dispatches SET task_id = 99 WHERE id = 29")
         original = self.db.read_bytes()
 
         result = self.invoke("init", expected=1)
         self.assertIn("foreign key check failed", result.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(self.db.read_bytes(), original)
 
     def test_init_refuses_v2_and_preserves_the_existing_database(self):
         self.invoke("init")
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("PRAGMA user_version=2")
         result = self.invoke("init", expected=1)
         self.assertIn("schema version 2", result.stderr)
         self.assertIn("new --db path", result.stderr)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
 
     def test_done_accepts_utf8_evidence_file(self):
@@ -913,7 +986,7 @@ class TeamUpTest(unittest.TestCase):
 
         reported = self.invoke("done", dispatch, "--turn", turn, "--evidence-file", path)
         self.assertEqual(reported["evidence"], evidence)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             stored, = db.execute("SELECT evidence FROM dispatches WHERE id = ?", (dispatch,)).fetchone()
         self.assertEqual(json.loads(stored), evidence)
         inline = self.invoke("done", dispatch, "--turn", turn, "--evidence", value)
@@ -1058,7 +1131,7 @@ class TeamUpTest(unittest.TestCase):
         replacement = self.invoke("retry", dispatch, "--override")
         self.assertEqual(replacement["retry_of"], dispatch)
         self.assertEqual(replacement["attempt"], 4)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             overrides = db.execute("SELECT dispatch_id, data FROM events WHERE kind = 'retry-override'").fetchall()
         self.assertEqual(
             [(dispatch_id, json.loads(data)["retry_of"]) for dispatch_id, data in overrides],
@@ -1123,7 +1196,7 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual(recovered, {**ended, "session": "logged-thread"})
         self.assertEqual(self.invoke(*start, "--session", "logged-thread"), recovered)
         self.invoke(*start, "--session", "different-thread", expected=1)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             events = db.execute("SELECT data FROM events WHERE kind = 'session-recovered'").fetchall()
         self.assertEqual([json.loads(data) for (data,) in events], [{"turn": turn, "session": "logged-thread"}])
         self.assertEqual(self.begin(dispatch), turn + 1)
@@ -1263,7 +1336,7 @@ class TeamUpTest(unittest.TestCase):
         observed = self.invoke("wait", run, "--timeout", timeout)
         self.assertEqual([event["kind"] for event in observed["events"]], [])
         self.assertGreaterEqual(time.monotonic() - started_at, timeout)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             last_event = db.execute("SELECT max(id) FROM events WHERE run_id = ?", (run,)).fetchone()[0]
         self.assertEqual(observed["cursor"], last_event)
         self.assertEqual(self.invoke("ack", run, observed["cursor"])["cursor"], last_event)
@@ -1284,7 +1357,7 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual((report["progress_step"], report["progress_total"]), (1, 3))
         self.assertEqual(report["progress_at"], report["heartbeat_at"])
         saved = self.invoke("status", run)["dispatches"][0]
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             event = json.loads(db.execute(
                 "SELECT data FROM events WHERE kind = 'progress' AND dispatch_id = ? ORDER BY id DESC LIMIT 1",
                 (dispatch,),
@@ -1382,12 +1455,12 @@ class TeamUpTest(unittest.TestCase):
 
     def test_board_groups_each_task_once_from_the_users_view(self):
         run, ids = self.build_board_run()
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             before = list(db.iterdump())
         board = self.invoke("board", run, "--json")
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(list(db.iterdump()), before)
-        self.assertEqual(set(board), {"run_id", "groups"})
+        self.assertEqual(set(board), {"run_id", "groups", "claude_slots"})
         groups = {group["key"]: {task["task_id"]: task["fact"] for task in group["tasks"]}
                   for group in board["groups"]}
         self.assertEqual([group["key"] for group in board["groups"]],
@@ -1620,7 +1693,7 @@ class TeamUpTest(unittest.TestCase):
 
     def test_wait_cursor_preserves_actionable_events_beyond_a_full_batch(self):
         run = self.run_create()
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.executemany(
                 "INSERT INTO events(run_id, kind, at, data) VALUES (?, ?, '2026-11-21', '{}')",
                 [(run, "heartbeat")] * 101 + [(run, "done")] * 101 + [(run, "heartbeat")],
