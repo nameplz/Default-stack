@@ -136,7 +136,11 @@ What you see and control:
 
 Fix turns occupy a worker slot, like first turns.
 
-Run state uses schema v6. Run `init` to upgrade a v3, v4, or v5 DB in place. Pass the same `--db` if you use a custom path. Other commands on a v3, v4, or v5 DB ask for `init` first. For v2 and older, use a new `--db` path and keep the old DB for its Run history.
+Same-session resume stays manual until you opt in. On an active Codex CLI coordinator, create the Run with `run-create --auto-continue` when you agree. The flag is off by default. It resumes one normal incomplete turn, and the next one waits for you. Supported workers are Codex `exec`, Claude CLI `stream-json`, and Cursor print. Claude and Cursor automatic resume use a linked worktree. Claude Desktop, agy, and Cursor coordinators keep their existing follow-up steps. When you ask, the active Codex CLI coordinator resumes the Codex session with `resume-same`. The steps are in [manual resume](plugin/references/team-up.md#codex-워커의-수동-재개) and [automatic resume](plugin/references/team-up.md#정상-미완료-턴-자동-재개).
+
+Usage-limit resume reserves a worker only for a confirmed limit, and only on a Run created with `--auto-continue`. No worker has that automatic reservation enabled. The limits are in [worker usage limits](plugin/references/team-up.md#워커-사용-한도).
+
+Run state uses schema v8. Run `init` once on the existing absolute path to migrate a v3, v4, v5, v6, or v7 DB. Pass the same `--db` if you use a custom path. Other commands on one of those DBs ask for `init` first. Before the switch, confirm a running v6 worker has exited with the previous CLI and reconcile its state. Back up the SQLite files, then switch the coordinator and worker CLIs together. To go back, use that backup with the previous CLI. For a v2 or older DB, keep it for Run history and run `init` on a new absolute path.
 
 ## Development
 
