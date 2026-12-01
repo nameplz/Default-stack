@@ -1,2 +1,4 @@
+interface:
+  short_description: Coordinate Claude, Codex, Cursor, and agy workers
 policy:
   allow_implicit_invocation: false

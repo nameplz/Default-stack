@@ -14,7 +14,7 @@ RUN_NOTES_LIMIT = 4096
 RUN_NOTES_TRUNCATED = b"\n[Run notes truncated]"
 PROGRESS_TEXT_LIMIT = 200
 STALL_SECONDS = 1800
-ACTIVE_WORKERS = ("claude", "codex", "cursor")
+ACTIVE_WORKERS = ("claude", "codex", "cursor", "agy")
 WAKE_EVENTS = ("question", "done", "pr-checks-failed", "pr-conflict", "usage-limit-action")
 TASKS_SCHEMA = """CREATE TABLE {} (
     id INTEGER PRIMARY KEY,
