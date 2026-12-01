@@ -1,9 +1,11 @@
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import uuid
 
 from team_up_codex import check_session, codex_command, host_context, host_cwd, read_terminal
@@ -24,6 +26,17 @@ STDERR_DENIAL = re.compile(
 )
 STDERR_FAILURE = re.compile(r"^(?:error|fatal|ActionRequiredError)\s*:", re.I)
 STDERR_LIMIT = {"codex": CODEX_LIMIT, "claude": CLAUDE_LIMIT, "cursor": CURSOR_LIMIT}
+POLICY_SETTINGS = {
+    "cursor": ("cli-config.json", "Cursor", (
+        "approvalMode", "authInfo", "autoAcceptWebSearch", "model", "modelParameters",
+        "network", "permissions", "sandbox", "selectedModel",
+    )),
+    "agy": ("antigravity-cli/settings.json", "agy", (
+        "agentMode", "allowNonWorkspaceAccess", "contextWindow", "customModelsConfig",
+        "disableSlashCommands", "enableTerminalSandbox", "gcp", "model", "modelProvider",
+        "orchestrator", "permissions", "sandboxProxy", "toolPermission", "useG1Credits",
+    )),
+}
 
 
 def worker_context(worker, dispatch, options):
@@ -44,8 +57,8 @@ def worker_context(worker, dispatch, options):
         keys = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL")
     elif worker == "agy":
         home = Path.home() / ".gemini"
-        files = (home / "antigravity-cli/settings.json", checkout / ".gemini/settings.json")
-        keys = ()
+        files = (checkout / ".gemini/settings.json",)
+        keys = ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CORE_PROJECT")
     else:
         home = Path.home() / ".cursor"
         files = (checkout / ".cursor/cli.json",)
@@ -56,16 +69,14 @@ def worker_context(worker, dispatch, options):
         digest.update(os.fsencode(file) + b"\0")
         if file.is_file():
             digest.update(hashlib.sha256(file.read_bytes()).digest())
-    if worker == "cursor":
-        config = home / "cli-config.json"
+    if worker in POLICY_SETTINGS:
+        relpath, label, policy_keys = POLICY_SETTINGS[worker]
+        config = home / relpath
         try:
             settings = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
-            policy = {key: settings.get(key) for key in (
-                "approvalMode", "authInfo", "autoAcceptWebSearch", "model", "modelParameters",
-                "network", "permissions", "sandbox", "selectedModel",
-            )}
+            policy = {key: settings.get(key) for key in policy_keys}
         except (ValueError, AttributeError) as exc:
-            raise StateError("could not read the Cursor execution settings") from exc
+            raise StateError(f"could not read the {label} execution settings") from exc
         digest.update(json.dumps(policy, sort_keys=True).encode())
     digest.update(json.dumps(options, sort_keys=True).encode())
     for key in keys:
@@ -79,9 +90,33 @@ def check_worker_session(worker, home, session, directory):
         return
     if worker == "agy":
         try:
-            uuid.UUID(session)
-        except ValueError as exc:
+            if str(uuid.UUID(session)) != session:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError) as exc:
             raise StateError("the saved agy conversation ID is invalid") from exc
+        base = home / "antigravity-cli"
+        if not any((base / "conversations" / f"{session}{ext}").is_file() for ext in (".db", ".pb")):
+            raise StateError("the saved agy conversation is missing")
+        summaries = base / "conversation_summaries.db"
+        if summaries.is_file():
+            try:
+                with closing(sqlite3.connect(f"{summaries.resolve().as_uri()}?mode=ro", uri=True)) as db:
+                    row = db.execute(
+                        "SELECT killed, workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
+                        (session,),
+                    ).fetchone()
+            except (sqlite3.Error, OSError):
+                return
+            if row is not None:
+                killed, raw_uris = row
+                if killed:
+                    raise StateError("the saved agy conversation was killed")
+                try:
+                    uris = json.loads(raw_uris)
+                    if not isinstance(uris, list) or Path(directory).resolve().as_uri() not in uris:
+                        raise ValueError
+                except (ValueError, TypeError) as exc:
+                    raise StateError("the saved agy conversation does not belong to this checkout") from exc
         return
     workspace = re.sub(r"[^A-Za-z0-9-]", "-", str(directory))
     if worker == "claude":
@@ -102,7 +137,7 @@ def worker_command(worker, binary, dispatch, state_dir, git_dir, session, option
             "toolPermission": "proceed-in-sandbox",
             "permissions": {"allow": [f"write_file({state_dir})"]},
         })
-        command = [str(binary), "--sandbox", "--mode", "accept-edits",
+        command = [str(binary), "--sandbox", "--disable-slash-commands", "--mode", "accept-edits",
                    "--settings", settings,
                    "--output-format", "stream-json", "--print-timeout", "1800s"]
         for directory in dict.fromkeys((state_dir, Path(__file__).resolve().parent, git_dir)):
@@ -213,8 +248,10 @@ def agy_terminal(path):
                 elif payload["state"] == "ERROR":
                     error = payload.get("error") or (payload.get("tool_info") or {}).get("error") or {}
                     message = error.get("message", "").lower()
-                    blocked |= any(text in message for text in ("permission check failed", "permission denied"))
-                    failed = True
+                    denied = any(text in message for text in ("permission check failed", "permission denied"))
+                    blocked |= denied
+                    if denied or payload.get("step_type") != "tool" or error.get("type") != "TOOL_ERROR":
+                        failed = True
     except (ValueError, TypeError, KeyError, AttributeError):
         return session, "invalid-output"
     if blocked:

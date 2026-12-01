@@ -36,25 +36,54 @@ with (root / "calls.jsonl").open("a") as file:
     print(json.dumps(entry), file=file)
 mode = os.environ.get("FIXTURE_MODE", "normal")
 if worker == "agy":
-    code = {"bootstrap": 1, "usage": 2, "timeout": 3}.get(mode, 0)
-    if mode not in ("bootstrap", "usage"):
+    code = {"bootstrap": 1, "usage": 2, "timeout": 3, "failure": 1, "nonzero": 1, "empty": 2}.get(mode, 0)
+    if not resume and mode not in ("bootstrap", "usage", "empty"):
+        conv = root / ".gemini" / "antigravity-cli" / "conversations" / f"{session}.db"
+        conv.parent.mkdir(parents=True, exist_ok=True)
+        conv.touch()
+    if mode not in ("bootstrap", "usage", "empty"):
         print(json.dumps({"event": "init", "conversation_id": session}))
-        print(json.dumps({"event": "step_update", "step_update": {
-            "conversation_id": session, "state": "DONE", "step_type": "user_input",
-        }}))
-        result = {"conversation_id": session, "status": "SUCCESS"}
-        if mode == "denial":
-            result["denied_actions"] = [{"action": "write_file", "display_name": "Edit"}]
-        if mode == "timeout":
-            result.update(status="ERROR", finished_reason="print_timeout")
-        if mode == "mismatch":
-            result["conversation_id"] = "00000000-0000-0000-0000-000000000000"
-        print(json.dumps({"event": "result", "result": result}))
+        if mode == "truncated":
+            print('{"event":', end="", flush=True)
+        else:
+            print(json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": session, "state": "DONE", "step_type": "user_input",
+            }}))
+            if mode == "tool-error":
+                print(json.dumps({"event": "step_update", "step_update": {
+                    "conversation_id": session, "state": "ERROR", "step_type": "tool",
+                    "tool_info": {"error": {"type": "TOOL_ERROR", "message": "file does not exist"}},
+                }}))
+            elif mode == "non-tool-error":
+                print(json.dumps({"event": "step_update", "step_update": {
+                    "conversation_id": session, "state": "ERROR", "step_type": "planner",
+                    "error": {"type": "TOOL_ERROR", "message": "file does not exist"},
+                }}))
+            elif mode == "tool-permission-error":
+                print(json.dumps({"event": "step_update", "step_update": {
+                    "conversation_id": session, "state": "ERROR", "step_type": "tool",
+                    "tool_info": {"error": {"type": "TOOL_ERROR", "message": "permission check failed: denied"}},
+                }}))
+            elif mode in ("intermediate", "tool-other-error"):
+                print(json.dumps({"event": "step_update", "step_update": {
+                    "conversation_id": session, "state": "ERROR", "step_type": "tool",
+                    "tool_info": {"error": {"type": "INTERNAL", "message": "transient error"}},
+                }}))
+            result = {"conversation_id": session, "status": "ERROR" if mode == "failure" else "SUCCESS"}
+            if mode == "denial":
+                result["denied_actions"] = [{"action": "write_file", "display_name": "Edit"}]
+            if mode == "timeout":
+                result.update(status="ERROR", finished_reason="print_timeout")
+            if mode == "mismatch":
+                result["conversation_id"] = "00000000-0000-0000-0000-000000000000"
+            print(json.dumps({"event": "result", "result": result}))
     diagnostics = {
         "bootstrap": "ERROR loadCodeAssist HTTP 429",
         "usage": "flags provided but not defined: -unknown",
         "timeout": 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}',
         "stderr": 'AGY_ERROR: {"status":"INTERNAL"}',
+        "empty": 'AGY_ERROR: {"status":"INTERNAL"}',
+        "warning": "Warning: 합성 진단",
     }
     if mode in diagnostics:
         print(diagnostics[mode], file=sys.stderr)
@@ -194,13 +223,16 @@ class AutoContinueTest(AutoHostFixture, unittest.TestCase):
         self.brief.write_text("Use path A\n")
         self.host(2, "--brief-file", self.brief)
         second = self.reconcile(2)
-        self.assertEqual((second["phase"], second["outcome"], second["session"]), ("closed", "incomplete", THREAD))
-        self.assertEqual(self.cli("status", 1)["resume_attempts"], [])
+        self.assertEqual((second["phase"], second["outcome"], second["session"]), ("resume-pending", "incomplete", THREAD))
+        attempts = self.cli("status", 1)["resume_attempts"]
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual((attempts[0]["from_turn"], attempts[0]["next_turn"], attempts[0]["mode"], attempts[0]["state"]),
+                         (2, 3, "auto", "pending"))
         settings = json.dumps({
             "toolPermission": "proceed-in-sandbox",
             "permissions": {"allow": [f"write_file({self.state})"]},
         })
-        flags = ["--sandbox", "--mode", "accept-edits", "--settings", settings,
+        flags = ["--sandbox", "--disable-slash-commands", "--mode", "accept-edits", "--settings", settings,
                  "--output-format", "stream-json",
                  "--print-timeout", "1800s", "--add-dir", str(self.state),
                  "--add-dir", str(SCRIPT.parent), "--add-dir", str(self.repo / ".git")]
@@ -236,7 +268,7 @@ class AutoContinueTest(AutoHostFixture, unittest.TestCase):
         self.save("agy-abnormal-exits", evidence)
 
     def test_success_with_stderr_warning_can_reserve(self):
-        for worker in ("claude", "codex"):
+        for worker in ("claude", "codex", "agy"):
             with self.subTest(worker=worker):
                 self.start(worker)
                 self.first("warning")
@@ -363,7 +395,7 @@ sys.exit(team_up.main())
                             waiter.communicate()
 
     def test_normal_worker_twice_exits_and_resumes_once_after_ack(self):
-        for worker in ("claude", "codex", "cursor"):
+        for worker in ("claude", "codex", "cursor", "agy"):
             with self.subTest(worker=worker):
                 self.start(worker)
                 self.first()
@@ -399,7 +431,7 @@ sys.exit(team_up.main())
                 self.save(f"normal-{worker}", {"calls": calls, "status": status, "due_after_ack": due})
 
     def test_unsafe_results_do_not_reserve(self):
-        for worker in ("claude", "codex", "cursor"):
+        for worker in ("claude", "codex", "cursor", "agy"):
             evidence = {}
             for mode in ("denial", "failure", "stderr", "intermediate", "nonzero", "empty", "truncated"):
                 with self.subTest(worker=worker, mode=mode):
@@ -584,3 +616,177 @@ sys.exit(team_up.main())
         self.assertEqual(result["evidence"], report)
         self.assertEqual(self.reconcile(), result)
         self.save("abandoned-completion", status)
+
+    def write_agy_settings(self, payload):
+        path = self.root / ".gemini" / "antigravity-cli" / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8")
+
+    def write_agy_summary(self, *, killed=0, uris=None, schema=None):
+        path = self.root / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path) as db:
+            if schema is not None:
+                db.execute(schema)
+                return
+            db.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT PRIMARY KEY, killed INTEGER, workspace_uris TEXT)"
+            )
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                (THREAD, killed, json.dumps(uris)),
+            )
+
+    def test_agy_settings_and_env_context_changes(self):
+        base = {
+            "colorScheme": "dark",
+            "trustedWorkspaces": ["/tmp/before"],
+            "model": "gemini-pro",
+            "modelProvider": "google",
+            "permissions": {"allow": ["read_file"]},
+        }
+        self.start("agy")
+        self.write_agy_settings(base)
+        self.first()
+        self.assertEqual(self.reconcile()["phase"], "resume-pending")
+        self.write_agy_settings({**base, "colorScheme": "light", "trustedWorkspaces": ["/tmp/after"]})
+        token = self.claim()["token"]
+        self.host(2, "--token", token)
+        self.assertEqual(self.reconcile(2)["outcome"], "incomplete")
+        self.assertEqual(len(self.calls()), 2)
+
+        for label, mutated in (
+            ("model", {**base, "model": "gemini-flash"}),
+            ("modelProvider", {**base, "modelProvider": "vertex"}),
+            ("permissions", {**base, "permissions": {"allow": ["write_file"]}}),
+            ("broken-json", "{broken"),
+        ):
+            with self.subTest(change=label):
+                self.start("agy")
+                self.write_agy_settings(base)
+                self.first()
+                self.assertEqual(self.reconcile()["phase"], "resume-pending")
+                self.write_agy_settings(mutated)
+                self.claim(code=1)
+                attempt = self.cli("status", 1)["resume_attempts"][0]
+                self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+        with self.subTest(change="GEMINI_API_KEY"):
+            self.start("agy")
+            self.env["GEMINI_API_KEY"] = "fixture-key-before"
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            self.env["GEMINI_API_KEY"] = "fixture-key-after"
+            self.claim(code=1)
+            attempt = self.cli("status", 1)["resume_attempts"][0]
+            self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+    def test_agy_session_validation_blocks_invalid_and_allows_valid(self):
+        with self.subTest(case="missing-db"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            (self.root / ".gemini" / "antigravity-cli" / "conversations" / f"{THREAD}.db").unlink()
+            self.claim(code=1)
+            attempt = self.cli("status", 1)["resume_attempts"][0]
+            self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+        with self.subTest(case="pb-fallback"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            conv_dir = self.root / ".gemini" / "antigravity-cli" / "conversations"
+            (conv_dir / f"{THREAD}.db").unlink()
+            (conv_dir / f"{THREAD}.pb").touch()
+            self.assertTrue(self.claim()["token"])
+
+        with self.subTest(case="killed-summary"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            self.write_agy_summary(killed=1, uris=[(self.root / "worker").resolve().as_uri()])
+            self.claim(code=1)
+            attempt = self.cli("status", 1)["resume_attempts"][0]
+            self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+        with self.subTest(case="other-workspace-summary"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            self.write_agy_summary(killed=0, uris=[(self.root / "other").resolve().as_uri()])
+            self.claim(code=1)
+            attempt = self.cli("status", 1)["resume_attempts"][0]
+            self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+        with self.subTest(case="matching-workspace-summary"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            self.write_agy_summary(killed=0, uris=[(self.root / "worker").resolve().as_uri()])
+            self.assertTrue(self.claim()["token"])
+
+        with self.subTest(case="schema-mismatch-summary"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            self.write_agy_summary(schema="CREATE TABLE unrelated (foo TEXT)")
+            self.assertTrue(self.claim()["token"])
+
+        with self.subTest(case="invalid-workspace-uris"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            self.write_agy_summary(killed=0, uris={"not": "a-list"})
+            self.claim(code=1)
+            attempt = self.cli("status", 1)["resume_attempts"][0]
+            self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+        with self.subTest(case="noncanonical-uuid"):
+            self.start("agy")
+            self.first()
+            self.assertEqual(self.reconcile()["phase"], "resume-pending")
+            upper = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+            (self.root / ".gemini" / "antigravity-cli" / "conversations" / f"{upper}.db").touch()
+            with sqlite3.connect(self.db) as db:
+                db.execute("UPDATE dispatches SET session = ? WHERE id = ?", (upper, self.dispatch))
+                db.execute("UPDATE resume_attempts SET session = ? WHERE dispatch_id = ?", (upper, self.dispatch))
+                raw = db.execute(
+                    "SELECT report FROM codex_turn_exits WHERE dispatch_id = ? AND turn = 1",
+                    (self.dispatch,),
+                ).fetchone()[0]
+                report = json.loads(raw)
+                report["session"] = upper
+                db.execute(
+                    "UPDATE codex_turn_exits SET report = ? WHERE dispatch_id = ? AND turn = 1",
+                    (json.dumps(report), self.dispatch),
+                )
+            error = self.claim(code=1)
+            self.assertIn("invalid", error)
+            attempt = self.cli("status", 1)["resume_attempts"][0]
+            self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+    def test_agy_tool_error_recovery_and_non_recoverable_errors(self):
+        with self.subTest(mode="tool-error"):
+            self.start("agy")
+            self.first("tool-error")
+            reconciled = self.reconcile()
+            self.assertEqual(reconciled["phase"], "resume-pending")
+            status = self.cli("status", 1)
+            self.assertEqual(status["worker_exits"][0]["terminal"], "result.success")
+            self.assertEqual(len(status["resume_attempts"]), 1)
+
+        for mode, terminal in (
+            ("non-tool-error", "worker-error"),
+            ("tool-permission-error", "approval-blocked"),
+            ("tool-other-error", "worker-error"),
+        ):
+            with self.subTest(mode=mode):
+                self.start("agy")
+                self.first(mode)
+                reconciled = self.reconcile()
+                self.assertEqual((reconciled["phase"], reconciled["outcome"]), ("closed", "failure"))
+                status = self.cli("status", 1)
+                self.assertEqual(status["worker_exits"][0]["terminal"], terminal)
+                self.assertEqual(status["resume_attempts"], [])
+                self.assertEqual(status["due_resumes"], [])
