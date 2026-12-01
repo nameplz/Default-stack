@@ -1,4 +1,6 @@
+import json
 from pathlib import Path
+import os
 import subprocess
 import sys
 import unittest
@@ -48,6 +50,54 @@ class PrStateTest(TeamUpTest):
         self.invoke("pr-policy", task, "hold")
         self.assertEqual(self.begin(dispatch), 2)
         self.assertEqual(self.invoke("status", run)["pull_requests"][0]["fix_rounds"], 0)
+
+    def armed_pr(self):
+        run, task, dispatch = self.delivered_pr_dispatch()
+        self.pr_fixture(autoMergeRequest={"enabledAt": "now"})
+        self.invoke("pr-open", dispatch, "--number", 42)
+        self.approve_pr(run, task)
+        self.invoke("pr-arm", task)
+        stored = self.invoke("status", run)["pull_requests"][0]
+        self.assertEqual((stored["policy"], stored["auto_merge"]), ("auto", 1))
+        return run, task
+
+    def arm_github_fixture(self):
+        fixture = self.db.parent / "pr.json"
+        state = json.loads(fixture.read_text())
+        state["autoMergeRequest"] = {"enabledAt": "now"}
+        fixture.write_text(json.dumps(state))
+        return fixture
+
+    def test_hold_disarms_and_commits_when_view_fails(self):
+        run, task = self.armed_pr()
+        fixture = self.arm_github_fixture()
+        (self.db.parent / "fail-view").touch()
+        result = subprocess.run(
+            [*self.command, "pr-policy", str(task), "hold"],
+            cwd=self.cwd, env={**os.environ, "TEAM_UP_GH": str(self.fake_gh)},
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        saved = json.loads(result.stdout)
+        self.assertEqual((saved["policy"], saved["auto_merge"]), ("hold", 0))
+        stored = self.invoke("status", run)["pull_requests"][0]
+        self.assertEqual((stored["policy"], stored["auto_merge"]), ("hold", 0))
+        self.assertIn(["pr", "merge", "42", "--disable-auto"], self.gh_writes())
+        self.assertIn("gh pr merge 42 --disable-auto", result.stderr)
+        self.assertIn("temporary GitHub failure", result.stderr)
+        self.assertIsNone(json.loads(fixture.read_text())["autoMergeRequest"])
+
+    def test_hold_leaves_policy_unchanged_when_disarm_fails(self):
+        run, task = self.armed_pr()
+        fixture = self.arm_github_fixture()
+        (self.db.parent / "fail-view").touch()
+        refused = self.invoke(
+            "pr-policy", task, "hold", expected=1, env={"TEAM_UP_TEST_GH_FAIL_DISABLE": "1"},
+        )
+        self.assertIn("temporary disarm failure", refused.stderr)
+        stored = self.invoke("status", run)["pull_requests"][0]
+        self.assertEqual((stored["policy"], stored["auto_merge"]), ("auto", 1))
+        self.assertEqual(json.loads(fixture.read_text())["autoMergeRequest"], {"enabledAt": "now"})
 
     def test_merged_validates_against_the_database_repository_from_another_directory(self):
         self.linked_worktree()

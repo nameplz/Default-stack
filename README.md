@@ -128,7 +128,7 @@ What you see and control:
 
 | Command | Does |
 |---|---|
-| `board <run>` | Tasks grouped as 내 차례, 진행 중, 검토 대기, 머지 중, 막힘, 완료, with worker progress, worktree diff stats, and stalls after 30 minutes. An unanswered question stays in 내 차례. After the answer is saved, and before the next `begin`, that waiting Dispatch stays in 진행 중. `--json` and `--html` use the same groups |
+| `board <run>` | Tasks grouped as 내 차례, 진행 중, 검토 대기, 머지 중, 막힘, 완료, with worker progress, worktree diff stats, and stalls after 30 minutes. An unanswered question stays in 내 차례. After the answer is saved, and before the next `begin`, that waiting Dispatch stays in 진행 중. After `stop` on that unanswered question, the Task stays in 내 차례 with fact `중단 요청됨, 종료 확인 필요` and keeps its slot. Confirm the worker is gone, then run `exited <dispatch> --turn <turn> --code <code> --stopped` to close it. `--json` and `--html` use the same groups |
 | `board <run> --html [PATH] [--watch N]` | A self-contained HTML board that refreshes itself. With `--watch`, it rewrites the page every N seconds without the coordinator and leaves a final page when the Run finishes |
 | `progress <dispatch> --turn N [--step k/n] <text>` | A worker reports its plan step. The board updates; the coordinator is not woken |
 | Run notes | Shared notes scoped to one Run, passed to each worker's next turn |

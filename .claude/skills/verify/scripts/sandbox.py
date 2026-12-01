@@ -281,6 +281,40 @@ def lifecycle(box, run):
     return {"delivered_patch_and_removed_worktree": True}
 
 
+def stopped_unanswered_question(box, run):
+    task = box.task(run, "Stop an unanswered question")
+    other = box.task(run, "Waits for the stopped question to close")
+    dispatch = box.team("reserve", run, "--task", task)["id"]
+    box.start(dispatch, 1)
+    question = box.team("record", dispatch, "--turn", 1, "Which file should I review?", cwd=box.worker)
+    waiting = box.end(dispatch, 1)
+    require(waiting["phase"] == "waiting", "question exit must leave the Dispatch waiting")
+    box.team("stop", dispatch)
+    refused = box.probe("answer", question["id"], "Later")
+    require(refused["exit_code"] == 1 and "no longer accepts answers" in refused.get("error", ""),
+            "answer must be refused after stop")
+    require(box.team("reserve", run, "--task", other) is None, "the stopped question must keep the slot")
+    board = box.team("board", run, "--json")
+    plain = box.command(PYTHON, SCRIPT, "--db", box.db, "board", run).stdout
+    page = box.root / "stopped-question.html"
+    box.team("board", run, "--html", page)
+    html = page.read_text()
+    fact = "중단 요청됨, 종료 확인 필요"
+    needs = [item for group in board["groups"] if group["key"] == "needs_user" for item in group["tasks"]]
+    require(len(needs) == 1 and needs[0]["task_id"] == task and needs[0]["fact"] == fact
+            and needs[0]["phase"] == "waiting",
+            "the stopped question must stay on the user's turn")
+    require("내 차례 (1)" in plain and fact in plain, "the text board must show the stop fact")
+    require('<h2>내 차례 <span class="count">1</span></h2>' in html and f'<p class="fact">{fact}</p>' in html,
+            "the HTML board must show the stop fact")
+    closed = box.team("exited", dispatch, "--turn", 1, "--code", 0, "--stopped")
+    require(closed["phase"] == "closed" and closed["outcome"] == "stopped",
+            "exited --stopped must close the waiting question")
+    reserved = box.team("reserve", run, "--task", other)
+    require(reserved is not None and reserved["task_id"] == other, "closing the stop must free the slot")
+    return True
+
+
 def questions(box, run):
     task = box.task(run, "Confirm which file to review")
     dispatch = box.reserve(run, task)["id"]
@@ -298,7 +332,9 @@ def questions(box, run):
     box.done(dispatch, 2, f"Reviewed {FILE}", f"git ls-files --error-unmatch {FILE}")
     box.wake(run, "done")
     require(box.end(dispatch, 2)["outcome"] == "success", "resumed turn must complete")
-    return {"same_session_with_answer": True}
+    stopped = stopped_unanswered_question(box, run)
+    return {"same_session_with_answer": True,
+            "stopped_question_stays_visible_until_stopped_exit": stopped}
 
 
 def gate(box, run):
@@ -676,6 +712,46 @@ def html_board(box, run):
     }
 
 
+def hold_armed_pr_when_view_fails(box, task, number):
+    gh = box.root / "gh"
+    real = box.root / "gh.real"
+    script = gh.read_text()
+    real.write_text(script)
+    real.chmod(0o700)
+    gh.write_text(f"""#!{PYTHON}
+import os
+import sys
+from pathlib import Path
+root = Path(__file__).resolve().parent
+args = sys.argv[1:]
+marker = root / "fail-one-view"
+if marker.exists() and args[:2] == ["pr", "view"]:
+    marker.unlink()
+    sys.stderr.write("temporary GitHub failure\\n")
+    raise SystemExit(1)
+os.execv(str(root / "gh.real"), [str(root / "gh.real"), *args])
+""")
+    gh.chmod(0o700)
+    (box.root / "fail-one-view").write_text("1")
+    try:
+        result = box.command(PYTHON, SCRIPT, "--db", box.db, "pr-policy", task, "hold")
+        held = json.loads(result.stdout)
+        require(held["policy"] == "hold" and held["auto_merge"] == 0,
+                "hold must be saved with auto-merge off when view fails after disarm")
+        require("gh pr merge" in result.stderr and "--disable-auto" in result.stderr,
+                "stderr must include the disarm result")
+        require("temporary GitHub failure" in result.stderr, "stderr must include the view error")
+        calls = [json.loads(line) for line in (box.root / "gh-calls.jsonl").read_text().splitlines()]
+        require(["pr", "merge", str(number), "--disable-auto"] in calls,
+                "gh must receive --disable-auto before the failed view is accepted")
+    finally:
+        gh.write_text(script)
+        gh.chmod(0o700)
+        real.unlink(missing_ok=True)
+        (box.root / "fail-one-view").unlink(missing_ok=True)
+    return held
+
+
 def pr_follow_up(box, run):
     number = 42
     task = box.task(run, "Deliver a PR for monitoring")
@@ -695,6 +771,7 @@ def pr_follow_up(box, run):
     box.team("gate", run, gate, "--decision", "approve")
     automatic = box.team("pr-policy", task, "auto", "--gate", gate)
     armed = box.team("pr-arm", task)
+    held_during_view_failure = hold_armed_pr_when_view_fails(box, task, number)
     passed = box.team("wait", run, "--timeout", 0)
     box.team("ack", run, passed["cursor"])
     remote_update(fixture, statusCheckRollup=[{"name": "verify", "conclusion": "FAILURE"}])
@@ -721,7 +798,10 @@ def pr_follow_up(box, run):
         and [call for call in calls if call[:2] == ["pr", "merge"]] == [
             ["pr", "merge", str(number), "--disable-auto"],
             ["pr", "merge", str(number), "--auto", "--squash", "--match-head-commit", armed["head_sha"]],
+            ["pr", "merge", str(number), "--disable-auto"],
         ],
+        "hold_disarms_when_view_fails": held_during_view_failure["policy"] == "hold"
+        and held_during_view_failure["auto_merge"] == 0,
         "wait_sync_reports_failure": [event["kind"] for event in passed["events"]] == ["pr-checks-passed"]
         and [event["kind"] for event in failed["events"]] == ["pr-checks-failed"]
         and failed["events"][0]["task_id"] == task,

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 from team_up_db import (
     StateError,
@@ -199,14 +200,26 @@ def pr_policy(db, args):
     if args.policy == "auto":
         gate = args.gate
         require_pr_gate(db, pr, gate)
-    error = None
-    try:
+    directory = None
+    if args.policy != "auto" and pr["auto_merge"]:
         directory = pr_directory(db)
+        note = gh(directory, "pr", "merge", pr["number"], "--disable-auto")
+        print(note.strip() or f"gh pr merge {pr['number']} --disable-auto", file=sys.stderr)
+    error = None
+    missed_view = False
+    remote = None
+    try:
+        if directory is None:
+            directory = pr_directory(db)
         remote = pr_view(directory, pr["number"])
     except (StateError, OSError) as exc:
         if args.policy == "auto":
             raise
-        error = exc
+        if pr["auto_merge"]:
+            print(str(exc), file=sys.stderr)
+            missed_view = True
+        else:
+            error = exc
     if args.policy == "auto":
         if remote["state"] != "OPEN" or pr_requires_hold(directory, remote):
             raise StateError(f"PR #{pr['number']} cannot use auto policy in its current GitHub state or merge policy")
@@ -214,10 +227,18 @@ def pr_policy(db, args):
         require_unchanged_pr(db, pr)
         if args.policy == "auto":
             require_pr_gate(db, pr, gate)
-        if (args.policy, gate) != (pr["policy"], pr["approval_gate"]):
+        if missed_view:
+            db.execute(
+                """UPDATE pull_requests SET policy = ?, approval_gate = ?, auto_merge = 0, updated_at = ?
+                WHERE id = ?""",
+                (args.policy, gate, timestamp(), pr["id"]),
+            )
+        elif (args.policy, gate) != (pr["policy"], pr["approval_gate"]):
             db.execute("UPDATE pull_requests SET policy = ?, approval_gate = ?, updated_at = ? WHERE id = ?",
                        (args.policy, gate, timestamp(), pr["id"]))
         current = pr_by_id(db, pr["id"])
+    if missed_view:
+        return dict(current)
     if error:
         raise error
     if args.policy != "auto":
