@@ -1072,7 +1072,7 @@ def auto_continue(box, run):
     evidence = {
         "normal-claude", "normal-codex", "normal-cursor", "failure-claude", "failure-codex",
         "failure-cursor", "slots-1", "slots-2", "deferred-expired", "disabled", "answer-before-exit",
-        "manual-question-follow-up", "agy-question-follow-up", "agy-abnormal-exits",
+        "manual-question-follow-up", "agy-question-follow-up", "agy-abnormal-exits", "normal-agy",
     }
     return {"auto_continue_cli_cases_passed": result.returncode == 0,
             "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}

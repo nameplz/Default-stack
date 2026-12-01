@@ -274,6 +274,9 @@ def board(db, args, *, include_slots=False):
             if host_exit and host_exit["terminal"] == "approval-blocked":
                 group, fact = "needs_user", "호스트 승인 확인 필요"
                 details["action_reason"] = host_exit["terminal"]
+            elif host_exit and host_exit["terminal"] == "print-timeout":
+                group, fact = "needs_user", "출력 시간 초과 · 확인 필요"
+                details["action_reason"] = host_exit["terminal"]
             usage = details.get("usage_limit", {})
             if group == "needs_user" and usage.get("kind") in ("usage-limit-candidate", "action-required"):
                 reason = details.get("action_reason") or usage.get("action_reason")
