@@ -98,8 +98,54 @@ class StoppedQuestionBoardTest(TeamUpTest):
         self.assertEqual(self.invoke("reserve", run, "--task", other)["task_id"], other)
 
 
+class ClosedFailureBoardTest(TeamUpTest):
+    def write_host_exit(self, dispatch, turn, terminal, code):
+        identity = {"pid": 4242, "started": "fixture-start"}
+        path = self.db.with_name(f".{self.db.name}.turns") / f"d{dispatch}-t{turn}"
+        path.mkdir(parents=True, mode=0o700)
+        (path / "runtime.json").write_text(json.dumps(identity), encoding="utf-8")
+        (path / "exit.json").write_text(json.dumps({
+            "created": True, "code": code, "streams_eof": True, "identity": identity,
+            "session": "00000000-0000-4000-8000-000000000001", "terminal": terminal,
+            "observed_at": "2026-12-01T00:00:00+00:00",
+        }), encoding="utf-8")
+        (path / "host.json").write_text(json.dumps({
+            "worker": "agy", "context_tag": "fixture", "placement_tag": ["0:0"],
+        }), encoding="utf-8")
+
+    def test_print_timeout_needs_user_and_worker_error_stays_failure(self):
+        worktree = self.linked_worktree()
+        run = self.run_create(1)
+        cases = (
+            ("print-timeout", 3, "출력 시간 초과 · 확인 필요", "print-timeout"),
+            ("worker-error", 0, "실패", None),
+        )
+        for terminal, code, _, _ in cases:
+            task = self.task(run, f"Close {terminal}", worker="agy")
+            dispatch = self.invoke(
+                "reserve", run, "--task", task, "--worktree", worktree, "--branch", "assigned",
+            )["id"]
+            turn = self.begin(dispatch)
+            self.write_host_exit(dispatch, turn, terminal, code)
+            closed = self.invoke("exited", dispatch, "--turn", turn, "--code", code, "--host-evidence")
+            self.assertEqual((closed["phase"], closed["outcome"]), ("closed", "failure"))
+        board = self.invoke("board", run, "--json")
+        needs = next(group for group in board["groups"] if group["key"] == "needs_user")
+        self.assertEqual(
+            [(item["fact"], item.get("action_reason")) for item in needs["tasks"]],
+            [(fact, reason) for _, _, fact, reason in cases],
+        )
+        page = self.db.parent / "board.html"
+        self.invoke("board", run, "--html", page)
+        html = page.read_text(encoding="utf-8")
+        self.assertIn('<section class="needs_user">', html)
+        for _, _, fact, _ in cases:
+            self.assertIn(f'<p class="fact">{fact}</p>', html)
+
+
 def load_tests(loader, standard_tests, pattern):
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(TeamUpBoardTest))
     suite.addTests(loader.loadTestsFromTestCase(StoppedQuestionBoardTest))
+    suite.addTests(loader.loadTestsFromTestCase(ClosedFailureBoardTest))
     return suite

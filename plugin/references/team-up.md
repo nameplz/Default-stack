@@ -84,7 +84,7 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 
 #### 정상 미완료 턴 자동 재개
 
-활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Cursor print 워커가 지원된다. Claude와 Cursor의 자동 재개는 링크된 worktree에서 사용한다. agy 워커의 자동 재개는 미검증이며, 질문과 완료 후 후속 작업은 `begin`으로 연다. Claude Desktop, agy, Cursor 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
+활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Cursor print, agy print 워커가 지원된다. Claude, Cursor, agy의 자동 재개는 링크된 worktree에서 사용한다. 질문과 완료 후 후속 작업은 `begin`으로 연다. Claude Desktop, agy, Cursor 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
 
 1. `begin`으로 첫 턴을 연다. 기존 brief를 비공개 파일에 저장한다. 호스트 실행 승인을 받은 셸에서 `worker-turn`을 시작한다. 각 승인된 검사 명령을 `--verify-command`로 전달한다.
 
@@ -263,20 +263,24 @@ Create a Task with `--worker agy` and reserve a linked worktree. After `begin`, 
   --host-approved --brief-file "$brief_file"
 ```
 
-The launcher runs the official `agy` binary from the assigned worktree. It passes the brief as one `-p` argument, closes stdin, and sets `--output-format stream-json` and `--print-timeout 1800s`. It sets `--sandbox --mode accept-edits`, uses `proceed-in-sandbox` for shell commands, and grants state-directory writes with a session-scoped `write_file` rule. It adds the state directory, team-up script directory, and Git common directory with `--add-dir`. Use a worker with verified read-only permissions for [main checkout reviews](#review-the-live-patch-in-the-main-checkout).
+The launcher runs the official `agy` binary from the assigned worktree. It passes the brief as one `-p` argument, closes stdin, and sets `--output-format stream-json` and `--print-timeout 1800s`. It sets `--sandbox --disable-slash-commands --mode accept-edits`, uses `proceed-in-sandbox` for shell commands, and grants state-directory writes with a session-scoped `write_file` rule. It adds the state directory, team-up script directory, and Git common directory with `--add-dir`. Use a worker with verified read-only permissions for [main checkout reviews](#review-the-live-patch-in-the-main-checkout).
 
-Run `worker-reconcile "$dispatch" --turn "$turn"` with the same Python, script, and DB prefix to record the runtime and confirmed exit. The wrapper reads `conversation_id` from the `init` event and saves it as the session ID on exit. Check the final result, permission denials, worktree effects, and DB reports before delivery. agy can return code 0 even when a tool was denied.
+Run `worker-reconcile "$dispatch" --turn "$turn"` with the same Python, script, and DB prefix to record the runtime and confirmed exit. The wrapper reads `conversation_id` from the `init` event and saves it as the session ID on exit. Check the final result, permission denials, worktree effects, and DB reports before delivery. agy can return code 0 when a tool was denied. Exit 0 is also a normal result when a recovered tool error is followed by `result.status` `SUCCESS`. A recovered tool error is a `step_update` with `step_type` `tool` and `error.type` `TOOL_ERROR` whose message does not contain `permission check failed` or `permission denied`.
+
+Before reusing a conversation ID, require a canonical UUID (`str(uuid.UUID(s)) == s`) and a local file `~/.gemini/antigravity-cli/conversations/<id>.db` or `<id>.pb`. If `conversation_summaries.db` exists, open it read-only with a `file:<db>?mode=ro` SQLite URI and read that conversation's row. Refuse the resume when `killed` is true or `workspace_uris` does not contain the resolved worktree URI. A missing row, `sqlite3.Error`, or a schema mismatch leaves the file check as the only gate.
+
+The resume context hash reads `~/.gemini/antigravity-cli/settings.json` as sorted JSON of these policy keys only: `agentMode`, `allowNonWorkspaceAccess`, `contextWindow`, `customModelsConfig`, `disableSlashCommands`, `enableTerminalSandbox`, `gcp`, `model`, `modelProvider`, `orchestrator`, `permissions`, `sandboxProxy`, `toolPermission`, `useG1Credits`. Broken JSON is an error. The worktree `.gemini/settings.json` stays a raw-text hash. The hash also covers `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_APPLICATION_CREDENTIALS`, and `CLOUDSDK_CORE_PROJECT`.
 
 For an answered question or an instruction on a completed Dispatch, confirm the process exited and run `begin` again. Pass the new turn and brief to the same launcher. The launcher uses `--conversation <id>` and repeats all session flags.
 
 | Exit | What to check |
 | --- | --- |
-| 0 | Check the structured result and DB reports. |
+| 0 | A structured `SUCCESS` is a normal result, including one after a recovered `TOOL_ERROR`. A permission denial is not. Check the DB reports. |
 | 1 | A first turn without a conversation ID counts as a failed start. Confirm the exit before `retry`. An initialization HTTP 429 is a start error. |
 | 2 | Check stderr for an invalid flag or argument. |
-| 3 | The print deadline elapsed. Check the partial output, saved conversation ID, and DB reports before deciding the next action. |
+| 3 | The print deadline elapsed (`print-timeout`). Do not schedule automatic resume. The board keeps the Task on 내 차례 as `출력 시간 초과 · 확인 필요`. |
 
-Check `AGY_ERROR` diagnostics in the saved stderr. The wrapper records both streams. agy follow-ups start with an explicit `begin`. On macOS, agy 1.5.20 wrote to the state DB from a linked worktree and resumed the same conversation after an answer. Timeout recovery and automatic resume remain unverified.
+Check `AGY_ERROR` diagnostics in the saved stderr. The wrapper records both streams. A permission denial, `AGY_ERROR`, a conversation ID mismatch, and `print-timeout` do not schedule automatic resume. Question and completion follow-ups still start with `begin`. On macOS, agy 1.5.20 wrote to the state DB from a linked worktree and resumed the same conversation after an answer. Automatic resume of one normal incomplete turn is supported on a linked worktree. Timeout recovery stays manual and unverified. Usage-limit auto-reservation stays off.
 
 ### Claude worker
 
@@ -447,7 +451,7 @@ GitHub can merge an armed PR between polls. If other actors can push to an armed
 
 ## Report progress with the board
 
-When you report progress to the user, run `board <run-id>` and show its output as is. It is read-only and places each Task in one group: 내 차례 (unanswered questions, undecided gates, failed, stopped, or incomplete Dispatches, three start failures, and PRs needing user action), 진행 중 (open Dispatches and ready Tasks marked 대기열), 검토 대기, 머지 중, 막힘 (with `←` naming what the Task waits on), and 완료. A waiting Dispatch with an unanswered question stays in 내 차례. After you save the answer with `answer`, that open Dispatch is 진행 중 until `begin`. Lead with the 내 차례 items. Use `board <run-id> --json` or `board <run-id> --html` for the same groups, and `status` when you need the raw records.
+When you report progress to the user, run `board <run-id>` and show its output as is. It is read-only and places each Task in one group: 내 차례 (unanswered questions, undecided gates, failed, stopped, or incomplete Dispatches, print timeouts shown as `출력 시간 초과 · 확인 필요`, three start failures, and PRs needing user action), 진행 중 (open Dispatches and ready Tasks marked 대기열), 검토 대기, 머지 중, 막힘 (with `←` naming what the Task waits on), and 완료. A waiting Dispatch with an unanswered question stays in 내 차례. After you save the answer with `answer`, that open Dispatch is 진행 중 until `begin`. Lead with the 내 차례 items. Use `board <run-id> --json` or `board <run-id> --html` for the same groups, and `status` when you need the raw records.
 
 If you record `stop` while that question is still unanswered, `board`, `board --json`, and `board --html` keep the Task in 내 차례. The fact is `중단 요청됨, 종료 확인 필요`. The Dispatch stays `waiting` and keeps its slot. `answer` is refused while that stop request is recorded. Confirm that the worker is gone, then run `exited <dispatch-id> --turn <turn> --code <code> --stopped`. The Dispatch closes with outcome `stopped` and the slot is free.
 
