@@ -161,8 +161,11 @@ def board_entry(task, dispatches, dependencies, dependents, gates, messages, pr,
         pending = [m for m in messages.get(latest["id"], ())
                    if m["kind"] == "question" and m["turn"] == latest["turn"]
                    and m["answer"] is None and not m["consumed"]]
-        if pending and not latest["stop_requested"]:
+        if pending:
             details = {"questions": [{"id": m["id"], "text": m["text"]} for m in pending]}
+            if latest["stop_requested"]:
+                details["phase"] = latest["phase"]
+                return "needs_user", "중단 요청됨, 종료 확인 필요", details
             if latest["phase"] == "waiting" and latest["exit_code"] != 0:
                 details["exit_code"] = latest["exit_code"]
             return "needs_user", pending[0]["text"], details

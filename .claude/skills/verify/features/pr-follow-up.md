@@ -18,7 +18,8 @@ Run `"$helper" drive "$sandbox" pr-follow-up` after launch and doctor.
 
 1. Deliver a Dispatch and register its PR against the sandbox's fake `gh`. Start the fixture with auto-merge enabled and require registration to disarm it and record hold. Probe `pr-arm` on hold.
 2. Reject auto policy with a missing approval and with an approved Task gate. Approve a dedicated PR gate, switch to auto, and require `pr-arm` to target the observed head SHA.
-3. Set the fake check to failing. Require `wait <run> --sync-prs 1` to report the failure and the dependent Task to stay blocked. Set the fake PR to merged, run `pr-sync`, and require the merge event and dependent reservation. Inspect `pr-probes.json` and `gh-calls.json`.
+3. After the PR is armed, fail the next `gh pr view` and run `pr-policy <task> hold`. Require exit 0, saved policy `hold`, `auto_merge` 0, a `--disable-auto` call, and both the disarm line and the view error on stderr.
+4. Set the fake check to failing. Require `wait <run> --sync-prs 1` to report the failure and the dependent Task to stay blocked. Set the fake PR to merged, run `pr-sync`, and require the merge event and dependent reservation. Inspect `pr-probes.json` and `gh-calls.json`.
 
 ## Gotchas
 

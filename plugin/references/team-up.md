@@ -93,6 +93,8 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 
 `codex-turn`이나 `worker-turn`이 `runtime.json`을 쓴 뒤 종료 보고 없이 끊겼다면 `worker-reconcile`에서 첫 턴도 `action_reason: runtime-unconfirmed`로 확인할 수 있다. 사용자가 호스트에서 기록된 PID와 프로세스 그룹이 사라졌음을 확인하면 `stop`을 기록한 뒤 `exited <Dispatch> --turn <턴> --code <종료 코드> --stopped`로 턴을 닫고 슬롯을 반환한다. 종료 코드를 확인할 수 없으면 1을 기록한다. 재개 턴에는 시작할 때 받은 `--token`을 함께 전달한다. 래퍼가 실행 중이거나 PID 또는 프로세스 그룹이 남아 있으면 슬롯을 계속 보유한다.
 
+첫 턴에서 `stop` 또는 `abandon --reason`을 기록했다면 `codex-reconcile`로 자식 미생성을 확인하고 각각 `stopped` 또는 `abandoned`로 닫을 수 있다. 호스트 잠금 아래 `exit.json`이 `created: false`이고 런타임 기록이 없을 때 슬롯을 반환한다.
+
 #### 정상 미완료 턴 자동 재개
 
 활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Cursor print 워커가 지원된다. Claude와 Cursor의 자동 재개는 링크된 worktree에서 사용한다. Claude Desktop, agy, Cursor 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
@@ -107,6 +109,9 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
    Claude에는 아래 [Claude CLI 절차](#claude-worker)의 도구 허용 규칙을 항목별로 `--claude-allow-tool`로 전달한다. 거부 규칙은 `--claude-deny-tool`, 실행 설정 파일은 `--claude-settings`로 전달한다. Cursor는 아래 [Cursor print 권한 절차](#cursor-worker)를 따른다. 토큰으로 재개할 때 래퍼가 기존 검사 명령과 워커 실행 설정을 재사용한다. 질문에 답해 `begin`으로 후속 턴을 열 때도 `worker-turn`에 새 턴 번호, brief 파일, 실행 설정을 전달한다.
 
 2. `worker-reconcile "$dispatch" --turn 1`로 PID와 종료를 조정한다. 래퍼가 실제 종료 코드와 두 스트림의 EOF를 기록한다. `status`의 `worker_exits`에서 판독 결과와 증거 디렉터리를 확인한다. exit 0, 현재 세션의 정상 결과, 완료 보고·질문·권한 차단·오류가 없는 미완료 턴에 예약이 생긴다. stderr의 일반 경고는 정상 결과를 유지한다. 예약은 Task와 worktree를 보유하고 실행 슬롯을 돌려준다.
+
+   질문 답변이나 완료 후 지시로 `begin`한 턴에서 `worker-reconcile`이 자식 미생성을 확인하면 `incomplete`로 닫고 슬롯을 반환한다. 중단 또는 포기를 기록한 경우에는 각각 `stopped` 또는 `abandoned`로 닫는다. 생성 여부가 불명확하면 슬롯을 계속 보유한다.
+
 3. `wait` 또는 `status`의 `due_resumes`를 읽는다. `ack`는 이벤트 커서만 옮긴다. 다른 깨우기 이벤트가 없어도 Dispatch의 종료로 Run 슬롯이 비면 `wait`가 해당 `exited` 이벤트를 반환한다. 기한이 된 예약이 있으면 `due_resumes`에 함께 표시한다. 코디네이터를 다시 열었으면 `status`의 예약과 호스트 기록을 먼저 확인한다.
 4. 직전 턴의 커밋, PR, 게시 결과를 신뢰할 수 있는 기록과 대조한다. 승인된 호스트 셸을 사용할 수 있고 외부 작업의 중복 위험을 확인했으면 예약의 `confirmed_head`로 시작을 취득한다. `worker-turn`은 기존 승인을 적용한 실제 호스트 셸에서 실행한다.
 
@@ -425,11 +430,15 @@ If worker activity is still expected in the Claude desktop app's Code tab, start
 3. For a failure, conflict, or any other follow-up on an open PR, queue an `instruct` on the same Dispatch. If the PR is armed, run `gh pr merge <number> --disable-auto` and then `pr-sync <run-id>` before calling `begin`. Call `begin` after the worker exits and a slot frees up. Resume the saved session and publish the reviewed fix. After three fix rounds, bring the remaining failure or conflict to the user. The board puts it under 내 차례.
 4. When the user explicitly approves auto-merge, create a new gate dedicated to that PR, such as `merge-pr-<number>`. Record approval with `gate <run-id> <name> --decision approve`, then run `pr-policy <task-id> auto --gate <name>`. Confirm the target branch requires the `verify` check before using `pr-arm <task-id>`. Use `pr-policy <task-id> hold` or `manual` to record a change in the user's decision. Never merge with `--admin`.
 
+When the open PR is armed, `pr-policy <task-id> hold` and `pr-policy <task-id> manual` run `gh pr merge <number> --disable-auto` before they save the new policy. The command writes that `gh` result on stderr. If disabling auto-merge fails, the command exits 1 and leaves the saved policy and `auto_merge` flag unchanged. If disabling auto-merge succeeds and `gh pr view` then fails, the command still saves the requested policy with auto-merge off, writes the view error on stderr, and exits 0.
+
 GitHub can merge an armed PR between polls. If other actors can push to an armed PR, enforce paths requiring approval in GitHub branch protection. Use `hold` for merge queues unless GitHub enforces the same policy, since disabling auto-merge does not remove a queued PR.
 
 ## Report progress with the board
 
 When you report progress to the user, run `board <run-id>` and show its output as is. It is read-only and places each Task in one group: 내 차례 (unanswered questions, undecided gates, failed, stopped, or incomplete Dispatches, three start failures, and PRs needing user action), 진행 중 (open Dispatches and ready Tasks marked 대기열), 검토 대기, 머지 중, 막힘 (with `←` naming what the Task waits on), and 완료. A waiting Dispatch with an unanswered question stays in 내 차례. After you save the answer with `answer`, that open Dispatch is 진행 중 until `begin`. Lead with the 내 차례 items. Use `board <run-id> --json` or `board <run-id> --html` for the same groups, and `status` when you need the raw records.
+
+If you record `stop` while that question is still unanswered, `board`, `board --json`, and `board --html` keep the Task in 내 차례. The fact is `중단 요청됨, 종료 확인 필요`. The Dispatch stays `waiting` and keeps its slot. `answer` is refused while that stop request is recorded. Confirm that the worker is gone, then run `exited <dispatch-id> --turn <turn> --code <code> --stopped`. The Dispatch closes with outcome `stopped` and the slot is free.
 
 Running Dispatches show their reported step and text, worktree diff stats, last update time, and a stall marker after 30 minutes without a heartbeat or progress report. The coordinator counts changes against `HEAD` and includes untracked files. Binary files contribute zero lines.
 
@@ -442,8 +451,8 @@ Use a positive whole number with `--watch` to keep the board current. When every
 ## Stop or retry
 
 - Treat an overdue heartbeat as a prompt to inspect the saved handle and start identity. Check the host or supervisor for current liveness. Keep the slot and worktree reserved while liveness is unknown.
-- Use `stop` to record a request. Ask the host to stop only the worker owned by that Dispatch. After confirmed termination, record `exited --stopped` with the current turn and exit code. If the user abandons an assignment, use `abandon --reason` and continue checking the worker until shutdown is confirmed.
-- If launch fails, use `exited --start-failed` after confirming there is no live worker. Use `retry` on a failed or incomplete Dispatch only after confirmed termination. The new Dispatch records the previous ID as `retry_of` and increments the attempt number. For linked placements, give the replacement a new worktree and preserve any undelivered work in the old worktree. For a main checkout review, leave out the worktree options to reuse the recorded placement and apply the review permissions again. Defer retries for permission or installation failures until the cause changes.
+- Use `stop` to record a request. Ask the host to stop only the worker owned by that Dispatch. After confirmed termination, run `worker-reconcile` for a wrapper turn with a host exit report, or record `exited --stopped` with the current turn and exit code for a direct launch. If the user abandons an active assignment, use `abandon --reason` and confirm shutdown. Abandoning a Dispatch before its exit is recorded takes precedence over its completion report. A dependent Task with `--after` still needs a successful completion.
+- If a wrapper fails to create a child, use `worker-reconcile` with the current turn. It returns the slot after confirming that the journal records `created: false` and there is no runtime record. For a failed direct launch on the first turn, use `exited --start-failed` after confirming there is no live worker. Use `retry` on a failed or incomplete Dispatch only after confirmed termination. The new Dispatch records the previous ID as `retry_of` and increments the attempt number. For linked placements, give the replacement a new worktree and preserve any undelivered work in the old worktree. For a main checkout review, leave out the worktree options to reuse the recorded placement and apply the review permissions again. Defer retries for permission or installation failures until the cause changes.
 - After three start failures for a Task, report the cause to the user. Use `retry <dispatch-id> --override` only when the user confirms the cause has changed and instructs you to retry. The override allows one attempt and records a `retry-override` event.
 - A turn event or process exit alone does not complete a Task. A normal turn that records a question stays available for an answer. A worker that exits without a report or a resumable question leaves the Task incomplete.
 
