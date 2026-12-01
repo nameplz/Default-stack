@@ -213,6 +213,38 @@ def cleanup(box):
     print(f"Removed {box.root}. Evidence remains at {box.evidence}.")
 
 
+def stopped_launch_releases_slot(box):
+    run = box.run("Recover a stopped launch")
+    task = box.task(run, "Launch a fake worker")
+    next_task = box.task(run, "Reuse the slot")
+    dispatch = box.reserve(run, task)["id"]
+    box.team("begin", dispatch)
+    bindir = box.root / "failed-launch-bin"
+    bindir.mkdir()
+    worker = bindir / "codex"
+    worker.write_text(f"#!{bindir / 'missing-interpreter'}\n")
+    worker.chmod(0o700)
+    brief = box.root / "failed-launch-brief.txt"
+    brief.write_text("Fixture prompt\n")
+    result = box.command("/usr/bin/env", "-u", "CODEX_SANDBOX", f"PATH={bindir}:/usr/bin:/bin",
+                         f"CODEX_HOME={box.root / 'codex-home'}", PYTHON, SCRIPT, "--db", box.db,
+                         "worker-turn", dispatch, "--turn", 1, "--host-approved", "--brief-file", brief)
+    journal = Path(json.loads(result.stdout)["evidence_dir"])
+    observed = json.loads((journal / "exit.json").read_text())
+    require(observed["created"] is False and not (journal / "runtime.json").exists(),
+            "the fake launch must record that no child was created")
+    requested = box.team("stop", dispatch)
+    require(box.team("reserve", run, "--task", next_task) is None, "stop must hold the slot until reconciliation")
+    closed = box.team("worker-reconcile", dispatch, "--turn", 1)
+    require((closed["phase"], closed["outcome"], closed["exit_code"]) == ("closed", "stopped", 127),
+            "reconciliation must close the stopped first turn without a child")
+    replacement = box.team("reserve", run, "--task", next_task)
+    require(replacement and replacement["task_id"] == next_task, "the next Task must get the released slot")
+    box.save("stopped-launch.json", {"host_exit": observed, "before": requested, "after": closed,
+                                    "replacement": replacement})
+    return True
+
+
 def lifecycle(box, run):
     task = box.task(run, "Append and verify a README line", scope=FILE)
     dispatch = box.reserve(run, task)["id"]
@@ -242,6 +274,7 @@ def lifecycle(box, run):
     box.git("restore", "--", FILE, cwd=box.worker)
     require(box.team("cleanup", run) == [{"id": dispatch, "worktree": str(box.worker), "branch": "worker"}],
             "cleanup must list only the clean, delivered worktree")
+    require(stopped_launch_releases_slot(box), "the stopped launch must release its slot")
     box.git("worktree", "remove", box.worker)
     require(box.team("cleanup", run) == [] and not box.worker.exists(), "Git must remove the worktree")
     box.git("show-ref", "--verify", "refs/heads/worker")
@@ -950,6 +983,9 @@ def auto_continue(box, run):
     box.env["VERIFY_TEAM_UP_AUTO_EVIDENCE"] = str(box.evidence)
     result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_auto.py",
                          allowed=(0, 1), timeout=120)
+    require(result.returncode != 0 or all((box.evidence / name).is_file() for name in (
+        "uncreated-question-follow-up.json", "uncreated-completion-follow-up.json", "abandoned-completion.json",
+    )), "the launch failure and abandonment evidence must be captured")
     evidence = {
         "normal-claude", "normal-codex", "normal-cursor", "failure-claude", "failure-codex",
         "failure-cursor", "slots-1", "slots-2", "deferred-expired", "disabled", "answer-before-exit",

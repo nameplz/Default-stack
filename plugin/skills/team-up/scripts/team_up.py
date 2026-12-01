@@ -534,14 +534,17 @@ def worker_reconcile(db, args):
         check_token(attempt, token)
         observed = read_json(path, "exit.json")
         runtime = read_json(path, "runtime.json")
-        if observed and observed["created"]:
+        created = observed.get("created") if observed is not None else None
+        if created is True:
             stopped = bool(dispatch["stop_requested"] or dispatch["taken_over"])
             return exited(db, SimpleNamespace(dispatch=args.dispatch, turn=args.turn, code=observed["code"],
                            start_failed=False, stopped=stopped, host_evidence=True, token=token, db_path=args.db_path))
         dispatch = current_turn(db, args)
         if runtime:
             reconcile_start(db, dispatch, attempt, runtime)
-        if idle and not runtime and (observed or not (path / "launching.json").exists()):
+        if idle and not runtime and not dispatch["runtime"] and (
+            created is False or (observed is None and not (path / "launching.json").exists())
+        ):
             if attempt and attempt["state"] in ("authorized", "started"):
                 if attempt["takeover_requested_at"]:
                     db.execute("UPDATE dispatches SET taken_over = 1 WHERE id = ?", (dispatch["id"],))
@@ -553,9 +556,11 @@ def worker_reconcile(db, args):
                            exited_at = ? WHERE dispatch_id = ? AND from_turn = ?""",
                            (now, dispatch["id"], attempt["from_turn"]))
                 dispatch_event(db, dispatch, "resume-start-failed", reason="worker-not-created")
-            elif observed and dispatch["phase"] == "running":
-                return exited(db, SimpleNamespace(dispatch=args.dispatch, turn=args.turn, code=127, start_failed=True,
-                               stopped=False, host_evidence=False, token=None, db_path=args.db_path))
+            elif attempt is None and created is False and dispatch["phase"] in ("running", "turn-ended"):
+                stopped = bool(dispatch["stop_requested"] or dispatch["taken_over"])
+                return exited(db, SimpleNamespace(dispatch=args.dispatch, turn=args.turn, code=127, start_failed=False,
+                               stopped=stopped, host_evidence=False, token=token, db_path=args.db_path),
+                              worker_not_created=True)
         elif idle and dispatch["phase"] in ("running", "turn-ended"):
             reason = "runtime-unconfirmed"
             if attempt and attempt["state"] in ("authorized", "started"):
@@ -687,7 +692,7 @@ def confirm_stopped_runtime(db, dispatch, attempt, path):
         reconcile_start(db, dispatch, attempt, runtime)
 
 
-def exited(db, args):
+def exited(db, args, *, worker_not_created=False):
     dispatch = dispatch_row(db, args.dispatch)
     worker = task_row(db, dispatch["task_id"])["worker"]
     if args.turn != dispatch["turn"]:
@@ -716,8 +721,10 @@ def exited(db, args):
         if dispatch["session"] is None and report["session"]:
             db.execute("UPDATE dispatches SET session = ? WHERE id = ?", (report["session"], args.dispatch))
         dispatch = current_turn(db, args)
-    elif saved is not None or attempt is not None or (path / "launching.json").exists() and not (
-        args.start_failed and (read_json(path, "exit.json") or {}).get("created") is False
+    elif not worker_not_created and (
+        saved is not None or attempt is not None or (path / "launching.json").exists() and not (
+            args.start_failed and (read_json(path, "exit.json") or {}).get("created") is False
+        )
     ):
         if saved is not None or not args.stopped or not (dispatch["stop_requested"] or dispatch["taken_over"]):
             raise StateError("this worker turn requires the structured host exit report")
@@ -738,22 +745,24 @@ def exited(db, args):
             raise StateError("the turn already has a recorded exit; use --stopped after confirming shutdown")
     elif dispatch["phase"] not in ("running", "turn-ended"):
         raise StateError("exited requires a begun turn")
-    if args.start_failed:
-        if (dispatch["turn"] != 1 or dispatch["session"] or dispatch["evidence"]
-                or dispatch["stop_requested"] or dispatch["taken_over"] or questions(db, dispatch)):
+    start_failed = False
+    if args.start_failed or worker_not_created:
+        start_failed = (dispatch["turn"] == 1 and not dispatch["session"] and not dispatch["evidence"]
+                        and not dispatch["stop_requested"] and not dispatch["taken_over"]
+                        and not dispatch["abandon_reason"] and not questions(db, dispatch))
+        if args.start_failed and not start_failed:
             raise StateError("--start-failed requires a first turn that did not start a usable session")
+    if start_failed:
         outcome = "start-failed"
     else:
         outcome = outcome_after_exit(dispatch)
-        if report and dispatch["evidence"]:
-            outcome = json.loads(dispatch["evidence"])["status"]
         if attempt and attempt["takeover_requested_at"]:
             db.execute("UPDATE dispatches SET taken_over = 1 WHERE id = ?", (args.dispatch,))
             if not dispatch["evidence"] and not dispatch["abandon_reason"]:
                 outcome = "taken-over"
     phase = "closed"
     pending_questions = questions(db, dispatch)
-    if outcome == "incomplete":
+    if outcome == "incomplete" and not worker_not_created:
         if pending_questions and (
             (args.code == 0 and report is None) or question_session_valid(db, dispatch, args.db_path, report, worker)
         ):

@@ -242,6 +242,25 @@ sys.exit(main())
         self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "worker-not-created"))
         self.assertEqual(len(self.calls()), 1)
 
+    def assert_uncreated_first_turn_releases_slot(self, outcome, action, *options):
+        (self.tooldir / "codex").write_text(f"#!{self.root / 'missing-interpreter'}\n")
+        host = self.host(1, "--brief-file", self.brief)
+        observed = json.loads((Path(host["evidence_dir"]) / "exit.json").read_text())
+        self.assertIs(observed["created"], False)
+        self.cli(action, self.dispatch, *options)
+        result = self.reconcile(1)
+        self.assertEqual((result["phase"], result["outcome"], result["exit_code"], result["runtime"]),
+                         ("closed", outcome, 127, None))
+        task = self.create_task()
+        self.assertEqual(self.cli("reserve", self.run_id, "--task", task)["task_id"], task)
+        self.assertEqual(self.calls(), [])
+
+    def test_uncreated_first_turn_honors_stop(self):
+        self.assert_uncreated_first_turn_releases_slot("stopped", "stop")
+
+    def test_uncreated_first_turn_honors_abandon(self):
+        self.assert_uncreated_first_turn_releases_slot("abandoned", "abandon", "--reason", "실행 없이 폐기")
+
     def test_indeterminate_creation_keeps_claim_and_defers_takeover(self):
         self.finish_first()
         self.reserve_resume()

@@ -439,3 +439,67 @@ sys.exit(team_up.main())
         self.assertEqual(self.reconcile(3)["outcome"], "incomplete")
         self.assertEqual([call["same_session"] for call in self.calls()], [False, True, True])
         self.save("manual-question-follow-up", self.cli("status", 1))
+
+    def test_uncreated_follow_up_releases_slot(self):
+        for follow_up in ("question", "completion"):
+            with self.subTest(follow_up=follow_up):
+                self.start("claude")
+                self.first()
+                if follow_up == "question":
+                    question = self.cli("record", self.dispatch, "--turn", 1, "합성 질문")
+                    self.assertEqual(self.reconcile()["phase"], "waiting")
+                    self.cli("answer", question["id"], "합성 답변")
+                else:
+                    report = {"status": "success", "result": "합성 완료", "changed_code": False,
+                              "verification": [{"command": "true", "exit_code": 0, "location": "일회용"}]}
+                    self.cli("done", self.dispatch, "--turn", 1, "--evidence", json.dumps(report))
+                    self.assertEqual(self.reconcile()["outcome"], "success")
+                    self.cli("instruct", self.dispatch, "완료 후 수정")
+                self.assertEqual(self.cli("begin", self.dispatch)["turn"], 2)
+                task = self.cli("task-create", 1, "--worker", "claude", "--goal", "다음 작업",
+                                "--scope", "read-only", "--evidence", "합성 검증")["id"]
+                self.assertIsNone(self.cli("reserve", 1, "--task", task))
+                (self.root / "bin" / "claude").write_text(f"#!{self.root / 'missing-interpreter'}\n")
+                host = self.host(2, "--brief-file", self.brief)
+                observed = json.loads((Path(host["evidence_dir"]) / "exit.json").read_text())
+                self.assertIs(observed["created"], False)
+                result = self.reconcile(2)
+                self.assertEqual((result["phase"], result["outcome"], result["exit_code"]),
+                                 ("closed", "incomplete", 127))
+                self.assertEqual(self.reconcile(2), result)
+                self.assertEqual(len(self.calls()), 1)
+                self.assertEqual(self.cli("reserve", 1, "--task", task)["task_id"], task)
+                status = self.cli("status", 1)
+                self.assertEqual(status["resume_attempts"], [])
+                self.save(f"uncreated-{follow_up}-follow-up", status)
+
+    def test_abandon_overrides_done_on_host_exit_and_blocks_dependent(self):
+        self.start()
+        task = self.cli("status", 1)["tasks"][0]["id"]
+        dependent = self.cli("task-create", 1, "--worker", "codex", "--goal", "완료 후 작업",
+                             "--scope", "read-only", "--evidence", "합성 검증", "--after", task)["id"]
+        report = {"status": "success", "result": "합성 완료", "changed_code": False,
+                  "verification": [{"command": "true", "exit_code": 0, "location": "일회용"}]}
+        command, options = self.command("worker-turn", self.dispatch, "--turn", 1, "--host-approved",
+                                        "--brief-file", self.brief, mode="hold")
+        with subprocess.Popen(command, **options) as running:
+            try:
+                end = time.monotonic() + 5
+                while not (self.root / "ready").exists():
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(.01)
+                self.cli("done", self.dispatch, "--turn", 1, "--evidence", json.dumps(report))
+                self.assertIsNotNone(self.cli("status", 1)["tasks"][0]["completed_at"])
+                self.cli("abandon", self.dispatch, "--reason", "완료 결과 폐기")
+            finally:
+                (self.root / "release").touch()
+                running.communicate(timeout=10)
+        self.assertEqual(running.returncode, 0)
+        result = self.reconcile()
+        status = self.cli("status", 1)
+        reservation = self.cli("reserve", 1, "--task", dependent)
+        self.assertEqual((result["phase"], result["outcome"], status["tasks"][0]["completed_at"], reservation),
+                         ("closed", "abandoned", None, None))
+        self.assertEqual(result["evidence"], report)
+        self.assertEqual(self.reconcile(), result)
+        self.save("abandoned-completion", status)
