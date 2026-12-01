@@ -1012,6 +1012,8 @@ def migrate_legacy_db(box, version, revision):
     after_repeat = json.loads(migrated("status", old_run).stdout)
     cursor = json.loads(migrated("task-create", old_run, "--worker", "cursor", "--goal", "Use Cursor",
                                  "--scope", "read-only", "--evidence", "Full result").stdout)
+    agy = json.loads(migrated("task-create", old_run, "--worker", "agy", "--goal", "Use agy",
+                              "--scope", "read-only", "--evidence", "Full result").stdout)
     with closing(sqlite3.connect(f"{legacy_db.as_uri()}?mode=ro", uri=True)) as db:
         integrity = db.execute("PRAGMA integrity_check").fetchall()
         foreign_keys = db.execute("PRAGMA foreign_key_check").fetchall()
@@ -1029,7 +1031,7 @@ def migrate_legacy_db(box, version, revision):
     )
     return {
         "init_required": legacy_init["schema_version"] == version and denied.returncode == 1
-        and "run init" in denied.stderr,
+        and "기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다" in denied.stderr,
         "in_place_upgrade_is_idempotent": init["schema_version"] == 8 and init["db"] == legacy_init["db"]
         and init == repeated and before_repeat == after_repeat and integrity == [("ok",)] and foreign_keys == [],
         "history_and_defaults_preserved": preserved
@@ -1041,6 +1043,7 @@ def migrate_legacy_db(box, version, revision):
         and (version >= 5 or all(after["dispatches"][0][key] is None for key in
                                 ("notes_version", "progress_text", "progress_step", "progress_total", "progress_at"))),
         "cursor_task_created": cursor["worker"] == "cursor" and cursor["run_id"] == old_run,
+        "agy_task_created": agy["worker"] == "agy" and agy["run_id"] == old_run,
         "dispatch_resumes_with_notes": resumed["id"] == dispatch and resumed["session"] == session
         and resumed["turn"] == 2
         and resumed["notes"] == "\n\n".join([note["text"], *(item["text"] for item in reversed(after["notes"]))])
@@ -1069,7 +1072,7 @@ def auto_continue(box, run):
     evidence = {
         "normal-claude", "normal-codex", "normal-cursor", "failure-claude", "failure-codex",
         "failure-cursor", "slots-1", "slots-2", "deferred-expired", "disabled", "answer-before-exit",
-        "manual-question-follow-up",
+        "manual-question-follow-up", "agy-question-follow-up", "agy-abnormal-exits",
     }
     return {"auto_continue_cli_cases_passed": result.returncode == 0,
             "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}

@@ -15,8 +15,10 @@ ADAPTERS = {
     "codex": "codex-exec-json-v1",
     "claude": "claude-stream-json-v1",
     "cursor": "cursor-stream-json-v1",
+    "agy": "agy-stream-json-v1",
 }
-SUCCESS = {"codex": "turn.completed", "claude": "result.success", "cursor": "result.success"}
+SUCCESS = {"codex": "turn.completed", "claude": "result.success", "cursor": "result.success",
+           "agy": "result.success"}
 STDERR_DENIAL = re.compile(
     r"^(?:error:\s*)?(?:permission denied|approval (?:required|denied)|user rejected)", re.I,
 )
@@ -27,7 +29,7 @@ STDERR_LIMIT = {"codex": CODEX_LIMIT, "claude": CLAUDE_LIMIT, "cursor": CURSOR_L
 def worker_context(worker, dispatch, options):
     if worker == "codex":
         return host_context()
-    name = "claude" if worker == "claude" else "agent"
+    name = "agent" if worker == "cursor" else worker
     executable = shutil.which(name)
     if executable is None:
         raise StateError(f"{name} CLI is not on the host PATH")
@@ -40,6 +42,10 @@ def worker_context(worker, dispatch, options):
         if options.get("settings"):
             files += (Path(options["settings"]),)
         keys = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL")
+    elif worker == "agy":
+        home = Path.home() / ".gemini"
+        files = (home / "antigravity-cli/settings.json", checkout / ".gemini/settings.json")
+        keys = ()
     else:
         home = Path.home() / ".cursor"
         files = (checkout / ".cursor/cli.json",)
@@ -71,6 +77,12 @@ def check_worker_session(worker, home, session, directory):
     if worker == "codex":
         check_session(home, session, directory)
         return
+    if worker == "agy":
+        try:
+            uuid.UUID(session)
+        except ValueError as exc:
+            raise StateError("the saved agy conversation ID is invalid") from exc
+        return
     workspace = re.sub(r"[^A-Za-z0-9-]", "-", str(directory))
     if worker == "claude":
         storage = home / "projects" / workspace / f"{session}.jsonl"
@@ -85,6 +97,19 @@ def worker_command(worker, binary, dispatch, state_dir, git_dir, session, option
         return codex_command(binary, dispatch, state_dir, git_dir, session)
     if dispatch["review_main"]:
         raise StateError("use the existing review-main launcher for this worker")
+    if worker == "agy":
+        settings = json.dumps({
+            "toolPermission": "proceed-in-sandbox",
+            "permissions": {"allow": [f"write_file({state_dir})"]},
+        })
+        command = [str(binary), "--sandbox", "--mode", "accept-edits",
+                   "--settings", settings,
+                   "--output-format", "stream-json", "--print-timeout", "1800s"]
+        for directory in dict.fromkeys((state_dir, Path(__file__).resolve().parent, git_dir)):
+            command += ["--add-dir", str(directory)]
+        if session is not None:
+            command += ["--conversation", session]
+        return command
     if worker == "cursor":
         command = [str(binary), "-p", "--trust", "--workspace", dispatch["worktree"],
                    "--output-format", "stream-json"]
@@ -161,16 +186,74 @@ def print_terminal(path, worker):
     return session, terminal
 
 
+def agy_terminal(path):
+    session = result = None
+    blocked = failed = False
+    try:
+        with (path / "stdout.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.endswith("\n") or result is not None:
+                    return session, "invalid-output"
+                event = json.loads(line)
+                kind = event["event"]
+                if kind == "init" and session is None:
+                    session = str(uuid.UUID(event["conversation_id"]))
+                    continue
+                if kind not in ("result", "step_update") or session is None:
+                    return session, "invalid-output"
+                payload = event[kind]
+                if payload["conversation_id"] != session:
+                    return session, "invalid-output"
+                if kind == "result":
+                    result = payload
+                    denied = result.get("denied_actions", [])
+                    if not isinstance(denied, list):
+                        return session, "invalid-output"
+                    blocked |= bool(denied)
+                elif payload["state"] == "ERROR":
+                    error = payload.get("error") or (payload.get("tool_info") or {}).get("error") or {}
+                    message = error.get("message", "").lower()
+                    blocked |= any(text in message for text in ("permission check failed", "permission denied"))
+                    failed = True
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return session, "invalid-output"
+    if blocked:
+        return session, "approval-blocked"
+    if result and result.get("finished_reason") == "print_timeout":
+        return session, "print-timeout"
+    if failed or result and result.get("status") == "ERROR":
+        return session, "worker-error"
+    if result and result.get("status") == "SUCCESS":
+        return session, "result.success"
+    return session, "invalid-output"
+
+
 def host_terminal(path, worker, strict):
-    session, terminal = read_terminal(path, strict) if worker == "codex" else print_terminal(path, worker)
+    if worker == "codex":
+        session, terminal = read_terminal(path, strict)
+    elif worker == "agy":
+        session, terminal = agy_terminal(path)
+    else:
+        session, terminal = print_terminal(path, worker)
     if strict and terminal != "approval-blocked":
         with (path / "stderr.log").open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 diagnostic = line.strip()
                 if STDERR_DENIAL.match(diagnostic):
                     return session, "approval-blocked"
+                if worker == "agy":
+                    if "auto-denied" in diagnostic and "headless mode" in diagnostic:
+                        return session, "approval-blocked"
+                    if diagnostic.startswith("AGY_ERROR:"):
+                        if terminal == "print-timeout" or "print_timeout" in diagnostic:
+                            return session, "print-timeout"
+                        terminal = "worker-error"
+                    elif (terminal != SUCCESS[worker] and "loadCodeAssist" in diagnostic
+                          and re.search(r"\b429\b", diagnostic)):
+                        terminal = "worker-error"
                 if terminal == SUCCESS[worker] and (
-                    STDERR_FAILURE.match(diagnostic) or STDERR_LIMIT[worker].match(diagnostic)
+                    STDERR_FAILURE.match(diagnostic)
+                    or (worker in STDERR_LIMIT and STDERR_LIMIT[worker].match(diagnostic))
                     or action_required(diagnostic)
                 ):
                     terminal = "worker-error"

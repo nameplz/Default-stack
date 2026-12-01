@@ -117,9 +117,9 @@ AUTO_START_LIMIT = 3
 USAGE_SCOPE = ("account_key", "provider", "model", "bucket", "version")
 
 
-def reserve_auto(db, dispatch, report):
+def reserve_auto(db, dispatch, report, worker):
     run = run_row(db, dispatch["run_id"])
-    if not run["auto_continue"]:
+    if not run["auto_continue"] or worker == "agy":
         return
     total, _, normal, deadline = auto_budget(db, dispatch["id"])
     now = int(time.time())

@@ -8,6 +8,8 @@
 
 합성 워커가 Claude CLI, Codex exec, Cursor print의 JSONL과 stderr를 내보내고 실제 프로세스로 종료한다. 래퍼와 코디네이터 명령은 저장소의 CLI를 사용한다.
 
+- `agy-question-follow-up.json`에서 여러 줄 brief가 `-p` 인자 하나로 전달되는지 확인한다. 답변 뒤 같은 대화 ID와 샌드박스 플래그로 새 턴을 열고 자동 예약이 없는지 확인한다.
+- `agy-abnormal-exits.json`에서 초기화 HTTP 429, 플래그 오류, 출력 시간 초과, 권한 거부, `AGY_ERROR`, 대화 ID 불일치를 확인한다. 한도 예약과 정상 미완료 자동 예약이 모두 비어 있어야 한다.
 - `normal-*.json`에서 같은 종료 보고를 두 번 반영하고 `ack` 뒤 새 CLI 프로세스로 예약을 찾는다. 두 취득 중 하나만 성공하고 같은 세션으로 T+1을 한 번 시작한다. T+1이 미완료이면 예약이 없고 작업을 사용자 차례로 보낸다.
 - `failure-*.json`에서 권한 거부, 중간 오류 뒤 성공, stderr 오류, 한도 실패, exit 1과 빈 stdout, 종료 코드 불일치, 잘린 JSON을 재생한다. 첫 워커 호출만 발생한다.
 - `slots-1.json`과 `slots-2.json`에서 각각 Run 슬롯과 Claude 슬롯을 채운다. `wait` 세 번이 타임아웃까지 기다리고 워커를 추가로 부르지 않는다. 슬롯 해제 후 자동 예약을 한 번 취득한다.

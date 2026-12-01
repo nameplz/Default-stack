@@ -115,14 +115,7 @@ def brief_notes(db, run_id):
     return content.decode("utf-8")
 
 
-def check_active_worker(worker):
-    if worker not in ACTIVE_WORKERS:
-        raise StateError(f"worker {worker!r} is not supported for new work; use claude, codex, or cursor. "
-                         "Existing records can still be inspected and closed.")
-
-
 def create_task(db, args):
-    check_active_worker(args.worker)
     run_row(db, args.run)
     dependencies = dict.fromkeys(args.after, "finish")
     dependencies.update(dict.fromkeys(args.after_merge, "merge"))
@@ -182,10 +175,9 @@ def mark_merged(db, args):
         return record_merge(db, task, base, sha)
 
 
-READY = f"""
+READY = """
     SELECT t.* FROM tasks t
     WHERE t.run_id = ? AND (? IS NULL OR t.id = ?)
-      AND t.worker IN ({', '.join('?' for _ in ACTIVE_WORKERS)})
       AND (? OR t.worker != 'claude')
       AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id = t.id)
       AND NOT EXISTS (
@@ -228,7 +220,6 @@ def worktree_spec(args):
 
 
 def insert_dispatch(db, task, worktree, branch, attempt=1, retry_of=None, review_main=False):
-    check_active_worker(task["worker"])
     if review_main and worktree is None:
         raise StateError("--review-main requires --worktree and --branch")
     if worktree:
@@ -252,11 +243,10 @@ def reserve(db, args):
         task = task_row(db, args.task)
         if task["run_id"] != args.run:
             raise StateError("the task belongs to another run")
-        check_active_worker(task["worker"])
     worktree, branch = worktree_spec(args)
     if not slot_available(db, run):
         return None
-    task = db.execute(READY, (args.run, args.task, args.task, *ACTIVE_WORKERS,
+    task = db.execute(READY, (args.run, args.task, args.task,
                               claude_slot_available(db, run))).fetchone()
     if task is None:
         return None
@@ -310,7 +300,6 @@ def questions(db, dispatch):
 
 def begin(db, args):
     snapshot = dispatch_row(db, args.dispatch)
-    check_active_worker(task_row(db, snapshot["task_id"])["worker"])
     if snapshot["worktree"]:
         check_worktree(db, snapshot["worktree"], snapshot["branch"], snapshot["review_main"])
     with transaction(db):
@@ -479,6 +468,9 @@ def worker_turn(db, args):
                 save_json(path, "host.json", host)
         if invalid is not None:
             raise invalid
+        if worker == "agy":
+            command += ["-p", prompt]
+            prompt = None
         run_worker(path, command, host_cwd(dispatch, args.db_path.parent), prompt, args.db_path,
                    lambda: dispatch_row(db, args.dispatch)["stop_requested"],
                    lambda directory: host_terminal(directory, worker, auto_continue or worker != "codex"))
@@ -589,17 +581,11 @@ def save_worktree(db, dispatch, worktree, branch):
     dispatch_event(db, dispatch, "worktree-registered", worktree=worktree, branch=branch)
 
 
-def check_start_registration(db, dispatch):
-    if dispatch["runtime"] is None and dispatch["phase"] in ("running", "turn-ended"):
-        check_active_worker(task_row(db, dispatch["task_id"])["worker"])
-
-
 def register(db, args):
     worktree, branch = worktree_spec(args)
     check_worktree(db, worktree, branch, dispatch_row(db, args.dispatch)["review_main"])
     with transaction(db):
         dispatch = current_turn(db, args)
-        check_start_registration(db, dispatch)
         save_worktree(db, dispatch, worktree, branch)
         return brief(db, args.dispatch)
 
@@ -620,7 +606,6 @@ def started(db, args):
                 raise StateError("start confirmation must match the authorized host process and session")
             reconcile_start(db, dispatch, attempt, identity)
             return brief(db, args.dispatch)
-        check_start_registration(db, dispatch)
         phase = dispatch["phase"]
         recovering = phase == "waiting" or (phase == "closed" and dispatch["evidence"])
         if phase not in ("running", "turn-ended") and not recovering:
@@ -746,7 +731,7 @@ def exited(db, args, *, worker_not_created=False):
     elif dispatch["phase"] not in ("running", "turn-ended"):
         raise StateError("exited requires a begun turn")
     start_failed = False
-    if args.start_failed or worker_not_created:
+    if args.start_failed or worker_not_created or (worker == "agy" and report and args.code == 1):
         start_failed = (dispatch["turn"] == 1 and not dispatch["session"] and not dispatch["evidence"]
                         and not dispatch["stop_requested"] and not dispatch["taken_over"]
                         and not dispatch["abandon_reason"] and not questions(db, dispatch))
@@ -787,7 +772,7 @@ def exited(db, args, *, worker_not_created=False):
     if outcome == "incomplete" and not pending_questions and not dispatch["unresumable"] and normal_exit(
         report, worker, dispatch["session"]
     ):
-        reserve_auto(db, dispatch, report)
+        reserve_auto(db, dispatch, report, worker)
     if report and saved is None:
         host = read_json(path, "host.json")
         classification = classify_usage_exit(path, worker, report, host.get("timezone"))
@@ -890,22 +875,15 @@ def record_question(db, args):
     return {"id": message_id, "dispatch_id": args.dispatch, "turn": args.turn, "text": args.question}
 
 
-def check_resumable_worker(db, dispatch):
-    worker = task_row(db, dispatch["task_id"])["worker"]
-    if worker not in ACTIVE_WORKERS:
-        raise StateError(f"worker {worker!r} is disabled and will not be resumed")
-
-
 def answer_question(db, args):
     message = db.execute("SELECT * FROM messages WHERE id = ? AND kind = 'question'", (args.question_id,)).fetchone()
     if message is None:
         raise StateError(f"unknown question {args.question_id}")
-    dispatch = dispatch_row(db, message["dispatch_id"])
-    check_resumable_worker(db, dispatch)
     if message["answer"] is not None:
         if message["answer"] != args.answer:
             raise StateError("the question already has a different answer")
         return dict(message)
+    dispatch = dispatch_row(db, message["dispatch_id"])
     if (dispatch["phase"] == "closed" or dispatch["stop_requested"] or dispatch["evidence"]
             or message["turn"] != dispatch["turn"]):
         raise StateError("the dispatch no longer accepts answers")
@@ -935,7 +913,6 @@ def ask(db, args):
 
 def instruct(db, args):
     dispatch = dispatch_row(db, args.dispatch)
-    check_resumable_worker(db, dispatch)
     if (dispatch["stop_requested"] or dispatch["taken_over"] or dispatch["abandon_reason"]
             or (dispatch["phase"] == "closed" and not dispatch["evidence"])):
         raise StateError("the dispatch no longer accepts instructions")

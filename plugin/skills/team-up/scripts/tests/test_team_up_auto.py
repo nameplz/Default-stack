@@ -25,13 +25,42 @@ worker = "cursor" if Path(sys.argv[0]).name == "agent" else Path(sys.argv[0]).na
 session = os.environ["FIXTURE_THREAD"]
 args = sys.argv[1:]
 resume = session in args
-prompt = sys.stdin.read()
+stdin = sys.stdin.read()
+prompt = args[args.index("-p") + 1] if worker == "agy" else stdin
 root = Path(os.environ["HOME"])
-f = json.loads(Path(os.environ["FIXTURE_EVENTS"]).read_text())[worker]
 entry = {"worker": worker, "pid": os.getpid(), "same_session": resume,
          "new_brief": all(term in prompt for term in ("Turn: 2", "합성 노트", "합성 지시", "합성 검증"))}
+if worker == "agy":
+    entry.update(args=args, stdin=stdin, worktree=os.getcwd())
 with (root / "calls.jsonl").open("a") as file:
     print(json.dumps(entry), file=file)
+mode = os.environ.get("FIXTURE_MODE", "normal")
+if worker == "agy":
+    code = {"bootstrap": 1, "usage": 2, "timeout": 3}.get(mode, 0)
+    if mode not in ("bootstrap", "usage"):
+        print(json.dumps({"event": "init", "conversation_id": session}))
+        print(json.dumps({"event": "step_update", "step_update": {
+            "conversation_id": session, "state": "DONE", "step_type": "user_input",
+        }}))
+        result = {"conversation_id": session, "status": "SUCCESS"}
+        if mode == "denial":
+            result["denied_actions"] = [{"action": "write_file", "display_name": "Edit"}]
+        if mode == "timeout":
+            result.update(status="ERROR", finished_reason="print_timeout")
+        if mode == "mismatch":
+            result["conversation_id"] = "00000000-0000-0000-0000-000000000000"
+        print(json.dumps({"event": "result", "result": result}))
+    diagnostics = {
+        "bootstrap": "ERROR loadCodeAssist HTTP 429",
+        "usage": "flags provided but not defined: -unknown",
+        "timeout": 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}',
+        "stderr": 'AGY_ERROR: {"status":"INTERNAL"}',
+    }
+    if mode in diagnostics:
+        print(diagnostics[mode], file=sys.stderr)
+    time.sleep(.08)
+    sys.exit(code)
+f = json.loads(Path(os.environ["FIXTURE_EVENTS"]).read_text())[worker]
 if not resume:
     workspace = re.sub(r"[^A-Za-z0-9-]", "-", os.getcwd())
     if worker == "codex":
@@ -42,7 +71,6 @@ if not resume:
         path = root / ".cursor" / "projects" / workspace.lstrip("-") / "agent-transcripts" / session / f"{session}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"type": "session_meta", "payload": {"id": session, "cwd": os.getcwd()}}))
-mode = os.environ.get("FIXTURE_MODE", "normal")
 if mode == "limit":
     output = json.loads(Path(os.environ["FIXTURE_LIMIT_OUTPUT"]).read_text())
     for event in output["events"]:
@@ -84,7 +112,7 @@ class AutoHostFixture:
         self.brief.write_text("합성 입력\n")
         bindir = self.root / "bin"
         bindir.mkdir()
-        for name in ("claude", "codex", "agent"):
+        for name in ("claude", "codex", "agent", "agy"):
             path = bindir / name
             path.write_text(f"#!{sys.executable}\n" + FAKE_WORKER)
             path.chmod(0o700)
@@ -154,6 +182,59 @@ class AutoHostFixture:
 
 
 class AutoContinueTest(AutoHostFixture, unittest.TestCase):
+    def test_agy_launch_and_question_follow_up_replay_sandbox_flags(self):
+        self.start("agy")
+        self.brief.write_text("합성 입력\n두 번째 줄\n")
+        self.first()
+        prompt = self.cli("record", self.dispatch, "--turn", 1, "Which path?")
+        first = self.reconcile()
+        self.assertEqual((first["phase"], first["session"], first["exit_code"]), ("waiting", THREAD, 0))
+        self.cli("answer", prompt["id"], "Use path A")
+        self.cli("begin", self.dispatch)
+        self.brief.write_text("Use path A\n")
+        self.host(2, "--brief-file", self.brief)
+        second = self.reconcile(2)
+        self.assertEqual((second["phase"], second["outcome"], second["session"]), ("closed", "incomplete", THREAD))
+        self.assertEqual(self.cli("status", 1)["resume_attempts"], [])
+        settings = json.dumps({
+            "toolPermission": "proceed-in-sandbox",
+            "permissions": {"allow": [f"write_file({self.state})"]},
+        })
+        flags = ["--sandbox", "--mode", "accept-edits", "--settings", settings,
+                 "--output-format", "stream-json",
+                 "--print-timeout", "1800s", "--add-dir", str(self.state),
+                 "--add-dir", str(SCRIPT.parent), "--add-dir", str(self.repo / ".git")]
+        first_call, second_call = self.calls()
+        self.assertEqual(first_call["args"], flags + ["-p", "합성 입력\n두 번째 줄\n"])
+        self.assertEqual(second_call["args"], flags + ["--conversation", THREAD, "-p", "Use path A\n"])
+        for call in (first_call, second_call):
+            self.assertEqual(call["stdin"], "")
+            self.assertEqual(call["worktree"], str(self.root / "worker"))
+        self.save("agy-question-follow-up", {"calls": self.calls(), "first": first, "second": second})
+
+    def test_agy_abnormal_exits_do_not_schedule_resumes(self):
+        evidence = {}
+        for mode, code, session, terminal, outcome in (
+            ("bootstrap", 1, None, "worker-error", "start-failed"),
+            ("usage", 2, None, "invalid-output", "failure"),
+            ("timeout", 3, THREAD, "print-timeout", "failure"),
+            ("denial", 0, THREAD, "approval-blocked", "failure"),
+            ("stderr", 0, THREAD, "worker-error", "failure"),
+            ("mismatch", 0, THREAD, "invalid-output", "failure"),
+        ):
+            with self.subTest(mode=mode):
+                self.start("agy")
+                path = Path(self.first(mode)["evidence_dir"])
+                report = json.loads((path / "exit.json").read_bytes())
+                self.assertEqual((report["code"], report["terminal"]), (code, terminal))
+                dispatch = self.reconcile()
+                self.assertEqual((dispatch["outcome"], dispatch["session"]), (outcome, session))
+                status = self.cli("status", 1)
+                self.assertEqual(status["resume_attempts"], [])
+                self.assertEqual(status["due_resumes"], [])
+                evidence[mode] = {"exit": report, "dispatch": dispatch, "worker_exits": status["worker_exits"]}
+        self.save("agy-abnormal-exits", evidence)
+
     def test_success_with_stderr_warning_can_reserve(self):
         for worker in ("claude", "codex"):
             with self.subTest(worker=worker):

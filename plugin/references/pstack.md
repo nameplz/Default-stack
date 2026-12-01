@@ -16,3 +16,5 @@ In Claude Code, Codex, and Cursor the version folder changes on every update, so
 "Follow pstack `<name>`" means: read `<pstack>/skills/<name>/SKILL.md` in full and carry out its procedure. Most pstack skills are user-invoked only, so read the file instead of calling a skill tool.
 
 Some skills exist only in one port (the Codex and agy port has `fix-ci`, `babysit`, `fix-merge-conflicts`; Claude Code and Cursor do not). When a named skill is missing, do the step directly and say so.
+
+For an agy Task, the coordinator follows the [agy worker procedure](team-up.md#agy-worker). The worker uses the Antigravity mapping above when its brief calls for a pstack skill.

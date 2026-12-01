@@ -217,10 +217,12 @@ def run_worker(path, command, cwd, prompt, db_path, stopped, terminal_reader=rea
     save_json(path, "launching.json", {"at": timestamp()})
     env = dict(os.environ, TEAM_UP_DB=str(db_path))
     with tempfile.TemporaryFile(dir=path) as stdin:
-        stdin.write(prompt.encode("utf-8"))
-        stdin.seek(0)
+        if prompt is not None:
+            stdin.write(prompt.encode("utf-8"))
+            stdin.seek(0)
         try:
-            worker = subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin, start_new_session=True,
+            worker = subprocess.Popen(command, cwd=cwd, env=env,
+                                      stdin=stdin if prompt is not None else subprocess.DEVNULL, start_new_session=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError:
             save_json(path, "exit.json", {"created": False, "observed_at": timestamp()})

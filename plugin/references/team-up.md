@@ -2,7 +2,7 @@
 
 Use one coordinator for one active Run in one local Git repository. Start only workers owned by the Run. Keep their execution handles and SQLite records so you can recover after a coordinator restart.
 
-Use `claude`, `codex`, or `cursor` for new Tasks. agy remains available as an interactive coordinator that the user starts directly.
+Use `claude`, `codex`, `cursor`, or `agy` for Tasks.
 
 ## Identify the host and open the Run
 
@@ -16,20 +16,7 @@ Use the local script's `--help` for command arguments. The examples put `--db` b
 
 v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다. 실행 중인 v6 워커는 이전 CLI로 종료를 확인하고 상태를 조정한다. SQLite 백업을 남기고 코디네이터와 워커 CLI를 함께 교체한다. 이전 버전으로 돌아갈 때는 백업과 이전 CLI를 함께 사용한다. v2 이하 DB는 이력을 위해 보존하고 새 절대 경로에 `init`을 실행한다.
 
-### Existing agy records
-
-agy worker dispatch is no longer supported. Google's [Antigravity Terms of Service §6](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq) prohibit third-party agent orchestration with consumer sign-in. team-up does not inspect authentication, so it blocks agy workers for all authentication types.
-
-Schema v5 preserves saved agy Tasks, Dispatches, events, and evidence. team-up blocks new agy Tasks, reservations, retries, turns, answers, and instructions. Automatic reservation skips saved agy Tasks. If the Dispatch is `running` or `turn-ended` and has no recorded runtime, team-up also rejects `register` and `started`. Use `status <run-id>` to inspect Tasks, Dispatches with completion evidence, dependencies, and messages. Use `wait <run-id> --timeout 0` to read unacknowledged `question` and `done` events.
-
-Use `stop <dispatch-id>` to close a reservation that never began. For a begun Dispatch, record `stop` and ask the host to terminate that exact worker if it is still live. Keep the slot and worktree while liveness is unknown, even if the Dispatch has no runtime handle. After confirming shutdown, record `exited <dispatch-id> --turn <turn> --code <exit-code> --stopped`. If the worker exited on its own and no stop was requested, reconcile the actual exit with `exited`. Preserve saved results and follow the usual [delivery and cleanup checks](#deliver-and-clean-up).
-
-After confirming that the old worker has shut down or never started, recover unfinished work in the same Run.
-
-1. Create a Claude or Codex Task with `task-create` for the remaining work. Carry over the applicable prerequisites and gates. Copy any unconsumed instruction text shown by `status` into the replacement Task's `--goal`.
-2. If you transferred instructions, record `abandon <dispatch-id> --reason "Moved pending instructions to Task <new-task-id>"` on the old Dispatch. For a completed Dispatch with confirmed exit and recorded delivery, this lets `cleanup <run-id>` list the worktree when the other cleanup checks pass.
-3. In `status`, find blocked Tasks whose `dependencies` reference the old prerequisite ID. Recreate those Tasks in prerequisite order, including any downstream Tasks blocked by them. For each recreated Task, pass the replacement prerequisite IDs to `--after` or `--after-merge` according to the original dependency. Carry over any unaffected prerequisites and gates. Preserve the original Tasks and Dispatches for history.
-4. Reserve the new Task IDs as they become ready. A completion dependency needs a successful result from the replacement prerequisite. A merge dependency also needs a recorded `merged` for that prerequisite after its changes reach the Run's base branch.
+Saved agy Tasks and Dispatches use the same lifecycle as new agy work. Check existing runtime handles and reconcile confirmed exits before resuming or retrying.
 
 ### Codex coordinator
 
@@ -97,7 +84,7 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 
 #### 정상 미완료 턴 자동 재개
 
-활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Cursor print 워커가 지원된다. Claude와 Cursor의 자동 재개는 링크된 worktree에서 사용한다. Claude Desktop, agy, Cursor 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
+활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Cursor print 워커가 지원된다. Claude와 Cursor의 자동 재개는 링크된 worktree에서 사용한다. agy 워커의 자동 재개는 미검증이며, 질문과 완료 후 후속 작업은 `begin`으로 연다. Claude Desktop, agy, Cursor 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
 
 1. `begin`으로 첫 턴을 연다. 기존 brief를 비공개 파일에 저장한다. 호스트 실행 승인을 받은 셸에서 `worker-turn`을 시작한다. 각 승인된 검사 명령을 `--verify-command`로 전달한다.
 
@@ -135,7 +122,7 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 | Claude | 꺼짐 | 기존 `json` 런처의 실패는 수동으로 처리한다. 단계 2의 `worker-turn` 스트림에서 현재 턴의 최종 429와 일치하는 구조화 창이 있으면 후보로 표시한다. |
 | Codex | 꺼짐 | `exec --json`의 날짜·분 단위 현지 시각은 안내에 사용한다. App Server의 같은 계정·제공자·모델 버킷 재조회는 어댑터 계약과 fixture로 검증했다. |
 | Cursor | 꺼짐 | 명시적인 사용량 소진 신호는 수동 조치로 표시한다. |
-| agy | 워커 미지원 | 초기화 API의 HTTP 429는 일반 시작 오류다. |
+| agy | 꺼짐 | 초기화 API의 HTTP 429는 시작 오류다. 구독 한도 신호와 리셋 시각은 미검증이다. |
 
 마스킹한 정상·모의 fixture를 통과했다. 실제 CLI 한도 신호 확인은 네 CLI 모두 자연 발생한 headless 실패 기록 0건이다. 자동 예약 활성 워커는 0개다. 활성화하려면 지원 버전의 자연 발생 headless 실패를 출력, 인증 유형, 관찰 시각, 종료 코드와 함께 마스킹해 보관한다. 해당 워커·버전·신호를 [허용 목록](../skills/team-up/scripts/team_up_limits.py)에 등록하고, 실제 실패 턴에 계정·제공자·모델 버킷을 연결할 수 있는 호스트 어댑터를 검증한다. Claude 계정의 기존 `json` 런처에 적용하려면 스트림의 세션 ID와 권한·종료 결과 보존부터 검증한다.
 
@@ -153,7 +140,7 @@ agy
 
 Use the same DB commands as the Claude and Codex hosts. Open the Run with `init`, `run-create`, and `task-create`. Dispatch workers with `reserve`, `begin`, and `started`. Track work with `wait`, `ack`, `status`, `turn-ended`, and `exited`. Finish with `delivered` and `cleanup`.
 
-Use Codex or Claude workers from an agy coordinator, following their sections below. Side sessions and `Agent` with `isolation: worktree` are available only in the Claude desktop app's Code tab.
+Use the worker procedures below for Codex, Claude, Cursor, or agy Tasks. Side sessions and `Agent` with `isolation: worktree` are available only in the Claude desktop app's Code tab.
 
 Launch workers as background shell jobs. Save each worker's execution handle, PID and process start identity, and output and exit-status file paths. Poll with `wait <run-id> --timeout 30` and the saved handles. After each return, reconcile questions, `done` reports, and exits, then pass the returned cursor to `ack`. Record `exited` only after confirming the actual exit code. There is no host notification; worker completion does not start a new coordinator turn.
 
@@ -171,7 +158,7 @@ Use the Cursor editor Agent chat, or the interactive agent CLI, in the target re
 
 Use the same DB commands as the Claude, Codex, and agy hosts. Open the Run with `init`, `run-create`, and `task-create`. Dispatch workers with `reserve`, `begin`, and `started`. Track work with `wait`, `ack`, `status`, `turn-ended`, and `exited`. Finish with `delivered` and `cleanup`.
 
-Launch `claude`, `codex`, and `cursor` workers as background shell jobs in the prepared worktree. Save each worker's PID and process start identity, and the paths of its output and exit-status files. Poll with `wait <run-id> --timeout 30`. After each return, reconcile questions, `done` reports, and exits, then pass the returned cursor to `ack`. Record `exited` only after confirming the actual exit code. There is no host notification. Worker completion does not start a new coordinator turn.
+Launch `claude`, `codex`, `cursor`, and `agy` workers as background shell jobs in the prepared worktree. Save each worker's PID and process start identity, and the paths of its output and exit-status files. Poll with `wait <run-id> --timeout 30`. After each return, reconcile questions, `done` reports, and exits, then pass the returned cursor to `ack`. Record `exited` only after confirming the actual exit code. There is no host notification. Worker completion does not start a new coordinator turn.
 
 Background shell job survival in the Cursor editor agent is unverified.
 
@@ -267,6 +254,30 @@ Record `turn.completed` or `turn.failed` with `turn-ended` when observed. After 
 
 If you missed the thread ID and the Dispatch is `turn-ended`, `waiting`, or closed with a completion report, read `thread.started` from the saved JSONL. Fill the missing ID for the current turn with `started <dispatch-id> --turn <turn> --session <thread-id>` before resuming.
 
+### agy worker
+
+Create a Task with `--worker agy` and reserve a linked worktree. After `begin`, save the brief to a private file and start `worker-turn` as a coordinator-owned background job from an approved host shell.
+
+```sh
+"$python" "$script" --db "$db" worker-turn "$dispatch" --turn "$turn" \
+  --host-approved --brief-file "$brief_file"
+```
+
+The launcher runs the official `agy` binary from the assigned worktree. It passes the brief as one `-p` argument, closes stdin, and sets `--output-format stream-json` and `--print-timeout 1800s`. It sets `--sandbox --mode accept-edits`, uses `proceed-in-sandbox` for shell commands, and grants state-directory writes with a session-scoped `write_file` rule. It adds the state directory, team-up script directory, and Git common directory with `--add-dir`. Use a worker with verified read-only permissions for [main checkout reviews](#review-the-live-patch-in-the-main-checkout).
+
+Run `worker-reconcile "$dispatch" --turn "$turn"` with the same Python, script, and DB prefix to record the runtime and confirmed exit. The wrapper reads `conversation_id` from the `init` event and saves it as the session ID on exit. Check the final result, permission denials, worktree effects, and DB reports before delivery. agy can return code 0 even when a tool was denied.
+
+For an answered question or an instruction on a completed Dispatch, confirm the process exited and run `begin` again. Pass the new turn and brief to the same launcher. The launcher uses `--conversation <id>` and repeats all session flags.
+
+| Exit | What to check |
+| --- | --- |
+| 0 | Check the structured result and DB reports. |
+| 1 | A first turn without a conversation ID counts as a failed start. Confirm the exit before `retry`. An initialization HTTP 429 is a start error. |
+| 2 | Check stderr for an invalid flag or argument. |
+| 3 | The print deadline elapsed. Check the partial output, saved conversation ID, and DB reports before deciding the next action. |
+
+Check `AGY_ERROR` diagnostics in the saved stderr. The wrapper records both streams. agy follow-ups start with an explicit `begin`. On macOS, agy 1.5.20 wrote to the state DB from a linked worktree and resumed the same conversation after an answer. Timeout recovery and automatic resume remain unverified.
+
 ### Claude worker
 
 - On a user turn in the Claude desktop app's Code tab, prefer the host's `start_session` side session in the prepared worktree. Store its session ID. On a question, confirm that the current turn is idle before recording its exit and keep the session open for the answer. Send the follow-up to that exact session. When the Dispatch finishes, use the host's session state and stop controls to verify shutdown before releasing the slot. For a preserved session, confirm that team-up's execution has ended and leave the idle session open.
@@ -349,7 +360,7 @@ In agent 2026.11.22, print mode does not wait for approval. This is observed beh
 
 Put the evidence file inside the worktree under an excluded path and pass it with `done --evidence-file`.
 
-`review-main` placement is not supported for Cursor workers.
+`review-main` placement is supported by the Codex and Claude procedures below.
 
 ## Review the live patch in the main checkout
 
@@ -467,4 +478,4 @@ Use a positive whole number with `--watch` to keep the board current. When every
 
 Run on a single machine in one local repository. Keep the coordinator's watch scoped to one Run. Coordination in the Codex Desktop app and Codex App Server is unverified and unsupported. Codex shell-session survival across coordinator exit, maximum Codex shell wait, CLI background `wait` auto-wake, and live desktop takeover of external Codex threads remain unverified. agy auto-wake (background task wake, timers, `/swarm`, and `agy acp`) is unverified. In agy, Auto mode without `--sandbox` can bypass the command sandbox. Independent worker limits and WAL lock wait with dozens of workers also remain unverified. For the Orca migration, the user controls when to disable `~/.agents/skills/orchestration`.
 
-Use official, unmodified `claude`, `codex`, and `agent` binaries only. team-up never reads, copies, or passes another tool's credentials. Each tool signs in through its own login. One user runs team-up on that user's own repositories. Do not use shared accounts. `run-create --claude-slots` caps concurrent Claude workers. The default is 2 and the maximum is 3. See Terms basis in the README Team-up section. Background shell job survival in the Cursor editor agent is unverified.
+Use official, unmodified `claude`, `codex`, `agent`, and `agy` binaries. team-up never reads, copies, or passes another tool's credentials. Each tool signs in through its own login. One user runs team-up on that user's own repositories. Do not use shared accounts. `run-create --claude-slots` caps concurrent Claude workers. The default is 2 and the maximum is 3. See Terms basis in the README Team-up section. Background shell job survival in the Cursor editor agent is unverified.
