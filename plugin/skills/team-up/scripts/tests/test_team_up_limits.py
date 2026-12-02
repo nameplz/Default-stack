@@ -268,7 +268,7 @@ class LimitJourneyTest(AutoHostFixture, unittest.TestCase):
 
     def test_all_production_workers_manual(self):
         evidence = {}
-        for worker in ("codex", "claude", "cursor"):
+        for worker in ("codex", "claude"):
             with self.subTest(worker=worker):
                 self.start(worker, enabled=False)
                 self.first("limit")
@@ -288,6 +288,15 @@ class LimitJourneyTest(AutoHostFixture, unittest.TestCase):
                 self.assertEqual([event["kind"] for event in events], ["usage-limit-action"])
                 evidence[worker] = {"board": current, "reservations": status["resume_attempts"]}
         self.save("production-disabled", evidence)
+
+    def test_grok_does_not_classify_legacy_cursor_usage_diagnostic(self):
+        self.start("cursor", enabled=False)
+        self.first("limit")
+        self.assertEqual(self.reconcile()["outcome"], "failure")
+        status = self.cli("status", 1)
+        self.assertEqual(status["worker_exits"][0]["usage_limit"], {"kind": "other"})
+        self.assertEqual(status["resume_attempts"], [])
+        self.assertEqual(status["due_resumes"], [])
 
     def test_due_recheck_jitter_wake_ack_and_deadline(self):
         self.start()

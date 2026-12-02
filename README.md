@@ -1,6 +1,6 @@
 # Default-stack
 
-Skills for Claude Code, Codex, Cursor, and Antigravity (agy): shape a vague idea in casual chat, then set repositories up so checks, not instructions, hold agents to the work and changes merge themselves once `verify` passes.
+Skills for Claude Code, Codex, Grok Build, Cursor, and Antigravity (agy): shape a vague idea in casual chat, then set repositories up so checks, not instructions, hold agents to the work and changes merge themselves once `verify` passes.
 
 ```
 coffee-chat
@@ -14,7 +14,7 @@ apply-stack → ship-it ← team-up, formal, explore
 | `ship-it` | Deliver a change as a pull request that merges itself once `verify` passes |
 | `formal` | Formally verify the riskiest property, keep the proof in line with the code, gate merges on it when it runs in about two minutes, otherwise run it on a schedule |
 | `explore` | Drive a release through the feature map and ship a fix PR for each bug reproduced twice, at most 5 per run |
-| `team-up` | Coordinate Claude, Codex, Cursor, and agy workers in separate Git worktrees, or assign read-only reviews of the main checkout, from Claude Code, Codex CLI, Cursor, or interactive agy, with Run state in SQLite |
+| `team-up` | Coordinate Claude, Codex, Grok Build, and agy workers in separate Git worktrees, or assign read-only reviews of the main checkout, from Claude Code, Codex CLI, Grok Build, Cursor, or interactive agy, with Run state in SQLite |
 
 Every skill runs only when you invoke it. Docs go to existing project docs when they fit, otherwise to `docs/default-stack/`.
 
@@ -73,10 +73,10 @@ mkdir -p ~/.cursor/plugins/local
 cp -R plugin ~/.cursor/plugins/local/default-stack
 ```
 
-Cursor CLI, from a checkout of this repository:
+Grok Build CLI, from a checkout of this repository:
 
 ```
-agent --plugin-dir ./plugin
+grok --plugin-dir ./plugin
 ```
 
 Invoke with `/coffee-chat`.
@@ -112,17 +112,19 @@ rm -rf ~/.cursor/plugins/local/default-stack
 cp -R plugin ~/.cursor/plugins/local/default-stack
 ```
 
-Cursor CLI: pull this repository.
+Grok Build CLI: pull this repository and restart Grok Build with the plugin directory.
 
 agy: pull this repository, then rerun `agy plugin install ./plugin`.
 
 ## Team-up
 
-Run `/default-stack:team-up` in the Claude desktop app's Code tab, the Claude Code CLI, an interactive agy session you start directly, or the Cursor editor Agent chat or the interactive agent CLI, or invoke `$default-stack:team-up` in an interactive Codex CLI session. Install Python 3 with SQLite's WAL-reset fix (SQLite 3.51.3+, or the 3.44.6+/3.50.7+ backports; `init` and `status` warn otherwise) and the CLI for each external worker type you use (Claude, Codex, Cursor, or agy). See the [coordinator guide](plugin/references/team-up.md).
+Run `/default-stack:team-up` in the Claude desktop app's Code tab, the Claude Code CLI, an interactive agy session you start directly, the Cursor editor Agent chat, or an interactive Grok Build session, or invoke `$default-stack:team-up` in an interactive Codex CLI session. Install Python 3 with SQLite's WAL-reset fix (SQLite 3.51.3+, or the 3.44.6+/3.50.7+ backports; `init` and `status` warn otherwise) and the CLI for each external worker type you use (Claude, Codex, Grok Build, or agy). See the [coordinator guide](plugin/references/team-up.md).
+
+Create a Task with `--worker cursor` to run Grok Build using its own login. Existing `cursor` Tasks keep that worker type. See the [Grok Build worker procedure](plugin/references/team-up.md#cursor-worker).
 
 Create a Task with `--worker agy` to run Antigravity in a linked worktree. Use the saved conversation ID for question and instruction follow-ups. See the [agy worker procedure](plugin/references/team-up.md#agy-worker).
 
-Terms basis. [Anthropic legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) says OAuth authentication is intended exclusively for purchasers of Claude Free, Pro, Max, Ultra, Team, and Enterprise subscription plans and is designed to support ordinary use of Claude Code and other native Anthropic applications. It says Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users. It says advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK. [Use the Claude Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540) says that, signed in with a Claude plan, the Claude Agent SDK and `claude -p` still draw from your subscription limits. [Codex non-interactive mode](https://developers.openai.com/codex/noninteractive) says `codex exec` runs Codex non-interactively in scripts and CI. It says `codex exec` reuses saved CLI authentication by default and that CI commonly supplies credentials explicitly. [Cursor headless CLI](https://cursor.com/docs/cli/headless) says to use print mode (`-p, --print`) for non-interactive scripting and automation, and that print mode follows the same approval rules as an interactive session. [Cursor terms of service](https://cursor.com/terms-of-service) section 1.5 is Use Restrictions. It begins "Except and solely to the extent such a restriction is impermissible under applicable law, you may not:" and includes "(viii) harvest, scrape, or extract data from the Service". Those terms say nothing specific about CLI print mode, scripts, or CI. The 2026-12-01 Antigravity terms change permits the use of the unmodified CLI in headless mode and its invocation as a subagent through supported interfaces. [Antigravity terms §6](https://antigravity.google/terms)
+Terms basis. [Anthropic legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) says OAuth authentication is intended exclusively for purchasers of Claude Free, Pro, Max, Ultra, Team, and Enterprise subscription plans and is designed to support ordinary use of Claude Code and other native Anthropic applications. It says Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users. It says advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK. [Use the Claude Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540) says that, signed in with a Claude plan, the Claude Agent SDK and `claude -p` still draw from your subscription limits. [Codex non-interactive mode](https://developers.openai.com/codex/noninteractive) says `codex exec` runs Codex non-interactively in scripts and CI. It says `codex exec` reuses saved CLI authentication by default and that CI commonly supplies credentials explicitly. Grok Build documents `grok -p` for scripting and automation. [Grok Build headless mode](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md) The 2026-12-01 Antigravity terms change permits the use of the unmodified CLI in headless mode and its invocation as a subagent through supported interfaces. [Antigravity terms §6](https://antigravity.google/terms)
 
 What you see and control:
 
@@ -136,7 +138,7 @@ What you see and control:
 
 Fix turns occupy a worker slot, like first turns.
 
-Same-session resume stays manual until you opt in. On an active Codex CLI coordinator, create the Run with `run-create --auto-continue` when you agree. The flag is off by default. It resumes one normal incomplete turn, and the next one waits for you. Supported workers are Codex `exec`, Claude CLI `stream-json`, Cursor print, and agy print. Claude, Cursor, and agy automatic resume use a linked worktree. Question answers and completion follow-ups still open with `begin`. Claude Desktop, agy, and Cursor coordinators keep their existing follow-up steps. When you ask, the active Codex CLI coordinator resumes the Codex session with `resume-same`. The steps are in [manual resume](plugin/references/team-up.md#codex-워커의-수동-재개) and [automatic resume](plugin/references/team-up.md#정상-미완료-턴-자동-재개).
+Same-session resume stays manual until you opt in. On an active Codex CLI coordinator, create the Run with `run-create --auto-continue` when you agree. The flag is off by default. It resumes one normal incomplete turn, and the next one waits for you. Supported workers are Codex `exec`, Claude CLI `stream-json`, Grok Build `stream-json`, and agy print. Claude, Grok Build, and agy automatic resume use a linked worktree. Question answers and completion follow-ups still open with `begin`. Claude Desktop, agy, Grok Build, and Cursor editor coordinators keep their existing follow-up steps. When you ask, the active Codex CLI coordinator resumes the Codex session with `resume-same`. The steps are in [manual resume](plugin/references/team-up.md#codex-워커의-수동-재개) and [automatic resume](plugin/references/team-up.md#정상-미완료-턴-자동-재개).
 
 Usage-limit resume reserves a worker only for a confirmed limit, and only on a Run created with `--auto-continue`. No worker has that automatic reservation enabled. The limits are in [worker usage limits](plugin/references/team-up.md#워커-사용-한도).
 

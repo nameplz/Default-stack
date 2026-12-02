@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from urllib.parse import quote
 
 from test_team_up_resume import SCRIPT, THREAD
 
@@ -21,7 +22,7 @@ import re
 import sys
 import time
 
-worker = "cursor" if Path(sys.argv[0]).name == "agent" else Path(sys.argv[0]).name
+worker = Path(sys.argv[0]).name
 session = os.environ["FIXTURE_THREAD"]
 args = sys.argv[1:]
 resume = session in args
@@ -30,7 +31,7 @@ prompt = args[args.index("-p") + 1] if worker == "agy" else stdin
 root = Path(os.environ["HOME"])
 entry = {"worker": worker, "pid": os.getpid(), "same_session": resume,
          "new_brief": all(term in prompt for term in ("Turn: 2", "합성 노트", "합성 지시", "합성 검증"))}
-if worker == "agy":
+if worker in ("agy", "grok"):
     entry.update(args=args, stdin=stdin, worktree=os.getcwd())
 with (root / "calls.jsonl").open("a") as file:
     print(json.dumps(entry), file=file)
@@ -97,9 +98,17 @@ if not resume:
     elif worker == "claude":
         path = root / ".claude" / "projects" / workspace / f"{session}.jsonl"
     else:
-        path = root / ".cursor" / "projects" / workspace.lstrip("-") / "agent-transcripts" / session / f"{session}.jsonl"
+        home = Path(os.environ.get("GROK_HOME", root / ".grok"))
+        store = home / "agent-host" / "sessions" / session
+        store.mkdir(parents=True, exist_ok=True)
+        (store / "session.sqlite").touch()
+        (home / "trusted_folders.toml").touch()
+        path = store / "meta.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"type": "session_meta", "payload": {"id": session, "cwd": os.getcwd()}}))
+    metadata = {"sessionId": session, "workspacePaths": [os.getcwd()]} if worker == "grok" else {
+        "type": "session_meta", "payload": {"id": session, "cwd": os.getcwd()},
+    }
+    path.write_text(json.dumps(metadata))
 if mode == "limit":
     output = json.loads(Path(os.environ["FIXTURE_LIMIT_OUTPUT"]).read_text())
     for event in output["events"]:
@@ -110,6 +119,10 @@ if mode == "limit":
 events = f["failure" if mode == "failure" else "normal"]
 if mode in ("denial", "intermediate"):
     events.insert(-1, f[mode])
+if mode == "approval-required":
+    events = events[:1]
+    print("permission required: Execute example was not run, as a headless run cannot ask for approval",
+          file=sys.stderr, flush=True)
 if mode != "empty":
     for event in events:
         print(json.dumps(event).replace("SESSION", session), flush=True)
@@ -141,15 +154,17 @@ class AutoHostFixture:
         self.brief.write_text("합성 입력\n")
         bindir = self.root / "bin"
         bindir.mkdir()
-        for name in ("claude", "codex", "agent", "agy"):
+        for name in ("claude", "codex", "agent-host", "agy"):
             path = bindir / name
             path.write_text(f"#!{sys.executable}\n" + FAKE_WORKER)
             path.chmod(0o700)
+        (bindir / "grok").symlink_to("agent-host")
         ps = bindir / "ps"
         ps.write_text("#!/bin/sh\nprintf 'fixture-process-%s\\n' \"$2\"\n")
         ps.chmod(0o700)
         self.env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
                         HOME=str(self.root), TEAM_UP_DB=str(self.db), CODEX_HOME=str(self.root / ".codex"),
+                        GROK_HOME=str(self.root / "grok-home"),
                         GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", FIXTURE_THREAD=THREAD,
                         FIXTURE_EVENTS=str(FIXTURES))
         self.env.pop("CODEX_SANDBOX", None)
@@ -429,6 +444,112 @@ sys.exit(team_up.main())
                 self.assertEqual(len(calls), 2)
                 self.assertTrue(calls[1]["same_session"] and calls[1]["new_brief"])
                 self.save(f"normal-{worker}", {"calls": calls, "status": status, "due_after_ack": due})
+
+    def test_grok_launch_and_question_follow_up(self):
+        self.start("cursor")
+        self.brief.write_text("--synthetic brief with Unicode: 합성 입력\n")
+        self.first()
+        prompt = self.cli("record", self.dispatch, "--turn", 1, "Which path?")
+        first = self.reconcile()
+        self.assertEqual((first["phase"], first["session"], first["exit_code"]), ("waiting", THREAD, 0))
+        self.cli("answer", prompt["id"], "Use path A")
+        self.cli("begin", self.dispatch)
+        self.brief.write_text("Use path A\n")
+        settings = Path(self.env["GROK_HOME"]) / "sandbox.toml"
+        settings.touch()
+        refused = self.cli("worker-turn", self.dispatch, "--turn", 2, "--host-approved",
+                           "--brief-file", self.brief, code=1)
+        self.assertIn("execution settings changed", refused)
+        self.assertEqual(len(self.calls()), 1)
+        settings.unlink()
+        self.host(2, "--brief-file", self.brief)
+        second = self.reconcile(2)
+        self.assertEqual((second["phase"], second["session"]), ("resume-pending", THREAD))
+        worker = str(self.root / "worker")
+        flags = ["--cwd", worker, "--trust", "--permission-mode", "dontAsk", "--no-memory",
+                 "--output-format", "stream-json"]
+        first_call, second_call = self.calls()
+        self.assertEqual(first_call["args"], flags + ["-p"])
+        self.assertEqual(first_call["stdin"], "--synthetic brief with Unicode: 합성 입력\n")
+        self.assertEqual(second_call["args"], flags + ["--resume", THREAD, "-p"])
+        self.assertEqual(second_call["stdin"], "Use path A\n")
+        for call in (first_call, second_call):
+            self.assertEqual(call["worker"], "grok")
+            self.assertEqual(call["worktree"], worker)
+        self.assertEqual([report["adapter"] for report in self.cli("status", 1)["worker_exits"]],
+                         ["grok-stream-json-v1"] * 2)
+        self.save("grok-question-follow-up", {"calls": self.calls(), "first": first, "second": second})
+
+    def test_grok_permissions_do_not_schedule_resumes(self):
+        evidence = {}
+        for mode in ("denial", "approval-required"):
+            with self.subTest(mode=mode):
+                self.start("cursor")
+                self.first(mode)
+                final = self.reconcile()
+                self.assertEqual((final["phase"], final["outcome"], final["exit_code"]), ("closed", "failure", 0))
+                status = self.cli("status", 1)
+                self.assertEqual(status["resume_attempts"], [])
+                self.assertEqual(status["due_resumes"], [])
+                report = status["worker_exits"][0]
+                self.assertEqual((report["terminal"], report["usage_limit"]["kind"]),
+                                 ("approval-blocked", "approval-blocked"))
+                evidence[mode] = report
+        self.save("grok-approval-blocked", evidence)
+
+    def test_grok_resume_refuses_changed_settings_or_native_session(self):
+        for case in ("worktree-policy", "main-grant", "sandbox", "hook", "overlay",
+                     "other-workspace", "missing-store"):
+            with self.subTest(case=case):
+                self.start("cursor")
+                home = Path(self.env["GROK_HOME"])
+                overlay = self.root / "overlay.toml"
+                if case == "overlay":
+                    self.env["GROK_CONFIG_PATH"] = str(overlay)
+                    overlay.write_text('[models]\ndefault = "fixture-before"\n')
+                self.first()
+                self.assertEqual(self.reconcile()["phase"], "resume-pending")
+                session = home / "agent-host" / "sessions" / THREAD
+                if case == "other-workspace":
+                    (session / "meta.json").write_text(json.dumps({
+                        "sessionId": THREAD, "workspacePaths": [str(self.repo)],
+                    }))
+                elif case == "missing-store":
+                    (session / "session.sqlite").unlink()
+                elif case == "sandbox":
+                    self.env["GROK_SANDBOX"] = "workspace"
+                elif case == "overlay":
+                    overlay.write_text('[models]\ndefault = "fixture-after"\n')
+                elif case == "hook":
+                    hooks = self.root / "worker" / ".grok/hooks"
+                    hooks.mkdir(parents=True)
+                    (hooks / "session-start.json").write_text("{}\n")
+                else:
+                    settings = {
+                        "worktree-policy": self.root / "worker" / ".grok/config.toml",
+                        "main-grant": home / "sessions" / quote(str(self.repo), safe="") / "permission_cli.toml",
+                    }[case]
+                    settings.parent.mkdir(parents=True, exist_ok=True)
+                    settings.write_text("[permission]\ndeny = ['Bash']\n")
+                self.claim(code=1)
+                self.assertEqual(len(self.calls()), 1)
+                attempt = self.cli("status", 1)["resume_attempts"][0]
+                self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+    def test_legacy_cursor_journal_keeps_its_adapter_and_cannot_schedule_resume(self):
+        self.start("cursor")
+        path = Path(self.first()["evidence_dir"])
+        host_file = path / "host.json"
+        host = json.loads(host_file.read_bytes())
+        del host["adapter"]
+        host_file.write_text(json.dumps(host))
+        first = self.reconcile()
+        self.assertEqual(first["phase"], "closed")
+        self.assertEqual(self.reconcile(), first)
+        status = self.cli("status", 1)
+        self.assertEqual(status["worker_exits"][0]["adapter"], "cursor-stream-json-v1")
+        self.assertEqual(status["resume_attempts"], [])
+        self.assertEqual(status["due_resumes"], [])
 
     def test_unsafe_results_do_not_reserve(self):
         for worker in ("claude", "codex", "cursor", "agy"):

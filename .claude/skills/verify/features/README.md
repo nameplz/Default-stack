@@ -23,6 +23,7 @@ Use one entry per user-facing journey. Follow the baseline in [verify](../SKILL.
 | 15 | [Run 동의에 따른 자동 재개](auto-continue.md) | `auto-continue` |
 | 16 | [확인된 워커 사용 한도](usage-limits.md) | `usage-limits` |
 | 17 | [v7 DB를 v8로 이관](migration-v8.md) | `migration-v8` |
+| 18 | [Grok Build worker on the host](grok-live.md) | `grok-live` |
 
 ## Driving conventions
 
