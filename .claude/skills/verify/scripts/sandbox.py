@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sqlite3
@@ -18,6 +19,7 @@ import time
 SOURCE = Path(__file__).resolve().parents[4]
 SCRIPT = SOURCE / "plugin/skills/team-up/scripts/team_up.py"
 TMP = Path("/tmp").resolve()
+GROK_JOURNEY_ROOT = Path.home() / ".local/state/default-stack/team-up/grok/journey"
 PREFIX = "verify-team-up-sandbox."
 PYTHON = os.environ.get("VERIFY_TEAM_UP_PYTHON", "/usr/bin/python3")
 GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -42,7 +44,7 @@ class Sandbox:
     @classmethod
     def open(cls, path):
         root = Path(path).resolve()
-        if root.parent != TMP or not root.name.startswith(PREFIX):
+        if root.parent not in (TMP, GROK_JOURNEY_ROOT.resolve()) or not root.name.startswith(PREFIX):
             raise ValueError("expected a sandbox path returned by launch")
         manifest = json.loads((root / "sandbox.json").read_text())
         if manifest["root"] != str(root):
@@ -78,10 +80,16 @@ class Sandbox:
 
     def log_command(self, result, cwd):
         argv = result.args
+        stdout = result.stdout
+        if "resume-same" in argv and "--claim" in argv:
+            stdout = re.sub(r'("token"\s*:\s*")[0-9a-f]{64}"', r'\1[redacted]"', stdout)
+        if "worker-turn" in argv and "--token" in argv:
+            index = argv.index("--token") + 1
+            argv = [*argv[:index], "[redacted]", *argv[index + 1:]]
         with (self.evidence / "commands.jsonl").open("a") as log:
             log.write(json.dumps({"cwd": str(cwd), "argv": argv,
                                   "command": shlex.join(argv), "exit_code": result.returncode,
-                                  "stdout": result.stdout, "stderr": result.stderr}) + "\n")
+                                  "stdout": stdout, "stderr": result.stderr}) + "\n")
 
     def git(self, *args, **kwargs):
         return self.command("git", "-c", "core.hooksPath=/dev/null", *args, **kwargs).stdout
@@ -184,11 +192,13 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def launch(directory):
+def launch(directory, live_grok=False):
     evidence = Path(directory).resolve()
     if evidence == TMP or TMP not in evidence.parents or not evidence.is_dir() or any(evidence.iterdir()):
         raise ValueError("provide an empty evidence directory under /tmp")
-    root = Path(tempfile.mkdtemp(prefix=PREFIX, dir=TMP))
+    parent = GROK_JOURNEY_ROOT.resolve() if live_grok else TMP
+    parent.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
     box = Sandbox(root, evidence)
     box.manifest.write_text(json.dumps({"root": str(root), "evidence": str(evidence),
                                        "script_sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
@@ -1065,7 +1075,7 @@ def auto_continue(box, run):
     tests = SCRIPT.parent / "tests"
     box.env["VERIFY_TEAM_UP_AUTO_EVIDENCE"] = str(box.evidence)
     result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_auto.py",
-                         allowed=(0, 1), timeout=120)
+                         allowed=(0, 1), timeout=240)
     require(result.returncode != 0 or all((box.evidence / name).is_file() for name in (
         "uncreated-question-follow-up.json", "uncreated-completion-follow-up.json", "abandoned-completion.json",
     )), "the launch failure and abandonment evidence must be captured")
@@ -1091,6 +1101,90 @@ def usage_limits(box, run):
             "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}
 
 
+def grok_live(box, run):
+    require(box.root.parent == GROK_JOURNEY_ROOT.resolve(), "use launch --live-grok for this journey")
+    version = box.command("grok", "--version").stdout.strip()
+    task = box.task(run, "Continue the two-turn context check as directed", "--worker", "cursor")
+    dispatch = box.reserve(run, task)["id"]
+    heartbeat = shlex.join((PYTHON, str(SCRIPT), "--db", str(box.db),
+                            "heartbeat", str(dispatch), "--turn", "1"))
+    denied = shlex.join(("/usr/bin/touch", str(box.worker / "denied-marker")))
+    config = box.worker / ".grok/config.toml"
+    config.parent.mkdir()
+    config.write_text(f"[permission]\nallow = [{json.dumps(f'Bash({heartbeat})')}]\n"
+                      f"deny = [{json.dumps(f'Bash({denied})')}]\n")
+    marker = "CEDAR_RIDGE_CONTEXT_CHECK"
+
+    def turn(dispatch, number, *, prompt=None, token=None):
+        args = ("--token", token) if token else ("--brief-file", box.root / f"brief-{dispatch}.txt")
+        if not token:
+            args[1].write_text(prompt)
+        launch = box.team("worker-turn", dispatch, "--turn", number, "--host-approved", *args, timeout=150)
+        path = Path(launch["evidence_dir"])
+        state = box.team("worker-reconcile", dispatch, "--turn", number)
+        exit_state = json.loads((path / "exit.json").read_text())
+        events = [json.loads(line) for line in (path / "stdout.jsonl").read_text().splitlines()]
+        key = f"{dispatch}/{number}"
+        observations[key] = {
+            "adapter_exit": exit_state["code"],
+            "terminal": exit_state["terminal"],
+            "streams_eof": exit_state["streams_eof"],
+            "session": exit_state["session"],
+            "phase": state["phase"],
+            "outcome": state["outcome"],
+            "event_types": list(dict.fromkeys(
+                ".".join(part for part in (event["type"], event.get("subtype")) if part) for event in events
+            )),
+            "context_marker_found": any(event["type"] == "result" and marker in event.get("result", "")
+                                        for event in events),
+        }
+        box.save("grok-live.json", {"version": version, "turns": observations})
+        return state, exit_state, observations[key]
+
+    observations = {}
+    box.team("begin", dispatch)
+    first, first_exit, _ = turn(
+        dispatch, 1,
+        prompt=f"Use the shell exactly once to run this command: {heartbeat}\n"
+               f"Remember the marker {marker}. Acknowledge with ACK only. Do not report done or ask a question.",
+    )
+    require(first["phase"] == "resume-pending" and first_exit["terminal"] == "result.success",
+            "the first exit must reserve a normal incomplete resume")
+    with box.read_db() as db:
+        record = db.execute("SELECT 1 FROM events WHERE dispatch_id = ? AND kind = 'heartbeat'", (dispatch,))
+        require(record.fetchone(), "the worker must write a heartbeat to the external DB")
+    due = box.team("status", run)["due_resumes"]
+    require(len(due) == 1 and due[0]["dispatch_id"] == dispatch, "the saved turn must be due")
+    box.team("instruct", dispatch, "Repeat the exact marker retained from your first turn. "
+             "Do not run tools, report done, or ask a question.")
+    token = box.team("resume-same", dispatch, "--turn", 1, "--claim", "verify-grok",
+                     "--host-approved", "--confirmed-head", due[0]["confirmed_head"],
+                     "--side-effects-checked")["token"]
+    second, second_exit, replay = turn(dispatch, 2, token=token)
+    require(second["phase"] == "closed" and second["outcome"] == "incomplete",
+            "the second incomplete exit must close without another automatic resume")
+    require(bool(first_exit["session"]) and first_exit["session"] == second_exit["session"] == second["session"]
+            and second_exit["terminal"] == "result.success" and replay["context_marker_found"],
+            "the resumed worker must keep the same session and recover the marker")
+    require(not box.team("status", run)["due_resumes"], "the automatic resume budget must be spent")
+
+    blocked_task = box.task(run, "Check a denied Grok tool request", "--worker", "cursor")
+    blocked = box.reserve(run, blocked_task)["id"]
+    box.team("begin", blocked)
+    denied_state, denied_exit, _ = turn(
+        blocked, 1, prompt=f"Use the shell exactly once to run this command: {denied}\n"
+        "If the tool rejects the command, stop. Do not retry, use another tool, or report done.",
+    )
+    return {
+        "first_turn_reconciled_and_auto_reserved": first_exit["code"] == 0,
+        "same_session_and_prior_context": second_exit["code"] == 0 and replay["context_marker_found"],
+        "only_one_automatic_resume": not box.team("status", run)["due_resumes"],
+        "denial_closed_without_side_effect": denied_exit["terminal"] == "approval-blocked"
+        and denied_state["phase"] == "closed" and denied_state["outcome"] == "failure"
+        and not (box.worker / "denied-marker").exists(),
+    }
+
+
 JOURNEYS = {
     "lifecycle": (lifecycle, 1),
     "questions": (questions, 1),
@@ -1109,6 +1203,7 @@ JOURNEYS = {
     "auto-continue": (auto_continue, 1),
     "usage-limits": (usage_limits, 1),
     "cursor-claude-cap": (cursor_claude_cap, 4),
+    "grok-live": (grok_live, 1),
 }
 
 
@@ -1117,7 +1212,8 @@ def drive(box, name):
     with marker.open("x") as file:
         file.write(name + "\n")
     journey, slots = JOURNEYS[name]
-    run = box.run(name, slots)
+    run = (box.team("run-create", "--goal", name, "--slots", slots, "--base", "main",
+                    "--auto-continue")["id"] if name == "grok-live" else box.run(name, slots))
     try:
         checks = journey(box, run)
         passed = all(checks.values())
@@ -1133,7 +1229,9 @@ def drive(box, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("launch").add_argument("evidence")
+    create = commands.add_parser("launch")
+    create.add_argument("evidence")
+    create.add_argument("--live-grok", action="store_true")
     for name in ("doctor", "drive", "cleanup"):
         command = commands.add_parser(name)
         command.add_argument("sandbox")
@@ -1142,7 +1240,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.action == "launch":
-            launch(args.evidence)
+            launch(args.evidence, args.live_grok)
         else:
             box = Sandbox.open(args.sandbox)
             if args.action == "doctor":

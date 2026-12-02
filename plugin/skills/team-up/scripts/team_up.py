@@ -451,6 +451,12 @@ def worker_turn(db, args):
                 check_placement(db, dispatch)
                 binary, home, context_tag = worker_context(worker, dispatch, options)
                 if session is not None:
+                    if worker == "cursor":
+                        previous = exit_report(db, args.dispatch, args.turn - 1)
+                        if previous is None or previous["adapter"] != ADAPTERS[worker]:
+                            raise StateError("a Grok follow-up requires a saved Grok host exit")
+                        if context_tag != previous["context_tag"]:
+                            raise StateError("the worker CLI, credentials, or execution settings changed")
                     check_worker_session(worker, home, session, host_cwd(dispatch, args.db_path.parent))
                 command = worker_command(worker, binary, dispatch, args.db_path.parent, Path(repository_common_dir(db)),
                                          session, options)
@@ -458,7 +464,7 @@ def worker_turn(db, args):
                 identity = identify_usage(worker, dispatch, path, options)
             if invalid is None:
                 host = {"context_tag": context_tag, "checks": checks, "placement_tag": placement_tag(dispatch),
-                        "worker": worker, "options": options}
+                        "worker": worker, "adapter": ADAPTERS[worker], "options": options}
                 if identity:
                     host["usage_identity"] = asdict(identity)
                 if worker == "codex":
@@ -504,7 +510,8 @@ def host_exit_report(path, code, worker):
         raise StateError("the supplied exit disagrees with the worker host evidence")
     if host.get("worker", "codex") != worker:
         raise StateError("the host journal belongs to a different worker")
-    return {**observed, "adapter": ADAPTERS[worker], "context_tag": host["context_tag"],
+    adapter = host.get("adapter", "cursor-stream-json-v1" if worker == "cursor" else ADAPTERS[worker])
+    return {**observed, "adapter": adapter, "context_tag": host["context_tag"],
             "placement_tag": host["placement_tag"], "evidence_dir": str(path)}
 
 
@@ -796,6 +803,8 @@ def question_session_valid(db, dispatch, db_path, report, worker):
     try:
         check_placement(db, dispatch, check_claim=False)
         if report:
+            if report["adapter"] != ADAPTERS[worker]:
+                return False
             host = read_json(Path(report["evidence_dir"]), "host.json")
             if host is None:
                 return False

@@ -30,17 +30,18 @@
     "denial": {"type":"system","subtype":"permission_denied","session_id":"SESSION"},
     "intermediate": {"type":"system","subtype":"api_retry","session_id":"SESSION"}
   },
-  "cursor": {
+  "grok": {
     "normal": [
       {"type":"system","subtype":"init","session_id":"SESSION"},
-      {"type":"assistant","session_id":"SESSION"},
+      {"type":"user","message":{"role":"user","content":[{"type":"text","text":"[masked]"}]},"session_id":"SESSION"},
+      {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"[masked]"}]},"session_id":"SESSION"},
       {"type":"result","subtype":"success","is_error":false,"session_id":"SESSION"}
     ],
     "failure": [
       {"type":"system","subtype":"init","session_id":"SESSION"},
       {"type":"error","session_id":"SESSION"}
     ],
-    "denial": {"type":"tool_call","subtype":"completed","tool_call":{"shellToolCall":{"result":{"rejected":{"reason":""}}}},"session_id":"SESSION"},
-    "intermediate": {"type":"error","session_id":"SESSION"}
+    "denial": {"type":"tool_call","subtype":"completed","call_id":"call-1","tool_call":{"function":{"name":"run_terminal_command","arguments":"{}","result":{"error":{"rejected":true}}}},"session_id":"SESSION"},
+    "intermediate": {"type":"retry","subtype":"starting","attempt":1,"is_resume":false,"session_id":"SESSION"}
   }
 }

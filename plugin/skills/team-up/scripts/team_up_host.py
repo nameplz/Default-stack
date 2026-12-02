@@ -6,17 +6,18 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+from urllib.parse import quote
 import uuid
 
 from team_up_codex import check_session, codex_command, host_context, host_cwd, read_terminal
-from team_up_db import StateError
-from team_up_limits import CLAUDE_LIMIT, CODEX_LIMIT, CURSOR_LIMIT, action_required
+from team_up_db import StateError, git
+from team_up_limits import CLAUDE_LIMIT, CODEX_LIMIT, action_required
 
 
 ADAPTERS = {
     "codex": "codex-exec-json-v1",
     "claude": "claude-stream-json-v1",
-    "cursor": "cursor-stream-json-v1",
+    "cursor": "grok-stream-json-v1",
     "agy": "agy-stream-json-v1",
 }
 SUCCESS = {"codex": "turn.completed", "claude": "result.success", "cursor": "result.success",
@@ -25,12 +26,8 @@ STDERR_DENIAL = re.compile(
     r"^(?:error:\s*)?(?:permission denied|approval (?:required|denied)|user rejected)", re.I,
 )
 STDERR_FAILURE = re.compile(r"^(?:error|fatal|ActionRequiredError)\s*:", re.I)
-STDERR_LIMIT = {"codex": CODEX_LIMIT, "claude": CLAUDE_LIMIT, "cursor": CURSOR_LIMIT}
+STDERR_LIMIT = {"codex": CODEX_LIMIT, "claude": CLAUDE_LIMIT}
 POLICY_SETTINGS = {
-    "cursor": ("cli-config.json", "Cursor", (
-        "approvalMode", "authInfo", "autoAcceptWebSearch", "model", "modelParameters",
-        "network", "permissions", "sandbox", "selectedModel",
-    )),
     "agy": ("antigravity-cli/settings.json", "agy", (
         "agentMode", "allowNonWorkspaceAccess", "contextWindow", "customModelsConfig",
         "disableSlashCommands", "enableTerminalSandbox", "gcp", "model", "modelProvider",
@@ -42,11 +39,12 @@ POLICY_SETTINGS = {
 def worker_context(worker, dispatch, options):
     if worker == "codex":
         return host_context()
-    name = "agent" if worker == "cursor" else worker
+    name = "grok" if worker == "cursor" else worker
     executable = shutil.which(name)
     if executable is None:
         raise StateError(f"{name} CLI is not on the host PATH")
-    binary = Path(executable).resolve()
+    entrypoint = Path(executable).absolute()
+    binary = entrypoint.resolve()
     checkout = Path(dispatch["worktree"])
     if worker == "claude":
         home = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))).resolve()
@@ -60,11 +58,19 @@ def worker_context(worker, dispatch, options):
         files = (checkout / ".gemini/settings.json",)
         keys = ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CORE_PROJECT")
     else:
-        home = Path.home() / ".cursor"
-        files = (checkout / ".cursor/cli.json",)
-        keys = ("CURSOR_API_KEY", "CURSOR_API_ENDPOINT", "XDG_CONFIG_HOME", "XDG_DATA_HOME")
+        home = (checkout / os.environ.get("GROK_HOME", str(Path.home() / ".grok"))).resolve()
+        files = grok_settings(home, checkout)
+        keys = sorted(key for key in os.environ
+                      if key.startswith(("GROK_", "XAI_")) or key == "CURSOR_API_KEY")
     info = binary.stat()
     digest = hashlib.sha256(os.fsencode(f"{os.getuid()}:{home}:{binary}:{info.st_ino}:{info.st_ctime_ns}"))
+    if worker == "cursor":
+        digest.update(os.fsencode(entrypoint) + b"\0")
+        auth = checkout / os.environ.get("GROK_AUTH_PATH", str(home / "auth.json"))
+        if auth.is_file():
+            info = auth.stat()
+            digest.update(os.fsencode(f"{auth}:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_ctime_ns}"))
+        binary = entrypoint
     for file in files:
         digest.update(os.fsencode(file) + b"\0")
         if file.is_file():
@@ -80,8 +86,39 @@ def worker_context(worker, dispatch, options):
         digest.update(json.dumps(policy, sort_keys=True).encode())
     digest.update(json.dumps(options, sort_keys=True).encode())
     for key in keys:
+        if worker == "cursor":
+            digest.update(os.fsencode(key) + b"=")
         digest.update(os.fsencode(os.environ.get(key, "") + "\0"))
     return binary, home, digest.hexdigest()
+
+
+def grok_settings(home, checkout):
+    user = Path.home()
+    managed = ("requirements.toml", "managed_config.toml")
+    files = [
+        home / "config.toml", home / "sandbox.toml",
+        checkout / ".grok/config.toml", checkout / ".grok/sandbox.toml",
+    ]
+    if overlay := os.environ.get("GROK_CONFIG_PATH"):
+        files.append(checkout / overlay)
+    for root in (user, checkout):
+        files.extend(root / name for name in (".claude/settings.json", ".claude/settings.local.json",
+                                              ".cursor/hooks.json"))
+    for hooks in (home / "hooks", checkout / ".grok/hooks"):
+        files.extend(sorted(hooks.glob("*.json")))
+    files.extend(root / name for root in (home, Path("/etc/grok")) for name in managed)
+    primary_record = git("worktree", "list", "--porcelain", "-z", directory=checkout, nul=True).split("\0\0", 1)[0]
+    scopes = [checkout]
+    if "bare" not in primary_record.split("\0"):
+        primary = Path(primary_record.split("\0", 1)[0].removeprefix("worktree ")).resolve()
+        if primary != checkout:
+            scopes.append(primary)
+            files.append(primary / ".claude/settings.local.json")
+    for scope in scopes:
+        grants = home / "sessions" / quote(str(scope), safe="")
+        files.append(grants / "permission.toml")
+        files.extend(sorted(grants.glob("permission_*.toml")))
+    return files
 
 
 def check_worker_session(worker, home, session, directory):
@@ -118,12 +155,21 @@ def check_worker_session(worker, home, session, directory):
                 except (ValueError, TypeError) as exc:
                     raise StateError("the saved agy conversation does not belong to this checkout") from exc
         return
+    if worker == "cursor":
+        try:
+            if str(uuid.UUID(session)) != session:
+                raise ValueError
+            saved = home / "agent-host" / "sessions" / session
+            metadata = json.loads((saved / "meta.json").read_bytes())
+            if (metadata["sessionId"] != session or not isinstance(metadata["workspacePaths"], list)
+                    or str(Path(directory).resolve()) not in metadata["workspacePaths"]
+                    or not (saved / "session.sqlite").is_file()):
+                raise ValueError
+        except (ValueError, OSError, TypeError, AttributeError, KeyError) as exc:
+            raise StateError("the saved Grok session is missing or does not belong to this checkout") from exc
+        return
     workspace = re.sub(r"[^A-Za-z0-9-]", "-", str(directory))
-    if worker == "claude":
-        storage = home / "projects" / workspace / f"{session}.jsonl"
-    else:
-        storage = home / "projects" / workspace.lstrip("-") / "agent-transcripts" / session / f"{session}.jsonl"
-    if not storage.is_file():
+    if not (home / "projects" / workspace / f"{session}.jsonl").is_file():
         raise StateError(f"the saved {worker} session is missing for this checkout")
 
 
@@ -146,32 +192,29 @@ def worker_command(worker, binary, dispatch, state_dir, git_dir, session, option
             command += ["--conversation", session]
         return command
     if worker == "cursor":
-        command = [str(binary), "-p", "--trust", "--workspace", dispatch["worktree"],
-                   "--output-format", "stream-json"]
-    else:
-        command = [str(binary), "-p", "--verbose", "--output-format", "stream-json"]
-        if options.get("settings"):
-            command += ["--settings", options["settings"]]
-        for key, flag in (("allow", "--allowedTools"), ("deny", "--disallowedTools")):
-            for tool in options.get(key, ()):
-                command += [f"{flag}={tool}"]
+        command = [str(binary), "--cwd", dispatch["worktree"], "--trust", "--permission-mode", "dontAsk",
+                   "--no-memory", "--output-format", "stream-json"]
+        if session is not None:
+            command += ["--resume", session]
+        return command + ["-p"]
+    command = [str(binary), "-p", "--verbose", "--output-format", "stream-json"]
+    if options.get("settings"):
+        command += ["--settings", options["settings"]]
+    for key, flag in (("allow", "--allowedTools"), ("deny", "--disallowedTools")):
+        for tool in options.get(key, ()):
+            command += [f"{flag}={tool}"]
     if session is not None:
         command += ["--resume", session]
     return command
 
 
-def cursor_rejected(event):
-    kind = event["type"]
-    if kind == "interaction_query":
-        response = event.get("result") or event.get("response")
-        return isinstance(response, dict) and (
-            "rejected" in response or any(isinstance(value, dict) and "rejected" in value
-                                         for value in response.values())
-        )
-    if kind == "tool_call" and event.get("subtype") == "completed":
-        return any(isinstance(call, dict) and isinstance(call.get("result"), dict)
-                   and "rejected" in call["result"] for call in event["tool_call"].values())
-    return False
+def grok_rejected(event):
+    if event["type"] != "tool_call" or event.get("subtype") != "completed":
+        return False
+    call = event["tool_call"]
+    result = call.get("result") or call["function"]["result"]
+    error = result.get("error")
+    return isinstance(error, dict) and error.get("rejected") is True
 
 
 def print_terminal(path, worker):
@@ -202,7 +245,10 @@ def print_terminal(path, worker):
                 if session and event.get("session_id", session) != session:
                     return session, "invalid-output"
                 if worker == "cursor":
-                    blocked |= cursor_rejected(event)
+                    if event["session_id"] != session:
+                        return session, "invalid-output"
+                    blocked |= grok_rejected(event)
+                    failed |= kind == "retry"
                 else:
                     blocked |= kind == "system" and event.get("subtype") == "permission_denied"
                 failed |= (kind in ("error", "api_retry", "rate_limit")
@@ -277,6 +323,8 @@ def host_terminal(path, worker, strict):
             for line in stream:
                 diagnostic = line.strip()
                 if STDERR_DENIAL.match(diagnostic):
+                    return session, "approval-blocked"
+                if worker == "cursor" and diagnostic.lower().startswith("permission required:"):
                     return session, "approval-blocked"
                 if worker == "agy":
                     if "auto-denied" in diagnostic and "headless mode" in diagnostic:

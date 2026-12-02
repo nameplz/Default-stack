@@ -2,11 +2,11 @@
 
 Use one coordinator for one active Run in one local Git repository. Start only workers owned by the Run. Keep their execution handles and SQLite records so you can recover after a coordinator restart.
 
-Use `claude`, `codex`, `cursor`, or `agy` for Tasks.
+Use `claude`, `codex`, `cursor`, or `agy` for Tasks. `cursor` runs Grok Build.
 
 ## Identify the host and open the Run
 
-1. In the Claude desktop app's Code tab, use the host's side-session tools when they are available. Note whether the current turn came from the user or a background notification. In the Claude Code CLI, use shell jobs for external workers. In an interactive Codex CLI session, follow the [Codex coordinator procedure](#codex-coordinator). In an interactive agy session, follow the [agy coordinator procedure](#agy-coordinator). In the Cursor editor Agent chat or the interactive agent CLI, follow the [Cursor coordinator procedure](#cursor-coordinator).
+1. In the Claude desktop app's Code tab, use the host's side-session tools when they are available. Note whether the current turn came from the user or a background notification. In the Claude Code CLI, use shell jobs for external workers. In an interactive Codex CLI session, follow the [Codex coordinator procedure](#codex-coordinator). In an interactive agy session, follow the [agy coordinator procedure](#agy-coordinator). In the Cursor editor Agent chat or an interactive Grok Build session, follow the [Cursor coordinator procedure](#cursor-coordinator).
 2. Use Python 3 with the SQLite WAL-reset fix for the coordinator and worker commands. For Claude workers, use the same executable in the Bash allow rule. `init` and `status` warn if the current Python uses an affected version. The fix is in SQLite 3.51.3 and later, with backports starting at 3.44.6 and 3.50.7 on their respective branches. [SQLite's WAL-reset notes](https://www.sqlite.org/wal.html#the_wal_reset_bug)
 3. Resolve `scripts/team_up.py` relative to the installed `SKILL.md`. Set `script` to its absolute path and `python` to the selected Python executable. Run `init` from the target repository before any worker connects. Keep the absolute DB path returned by `init`. Set `db` to that path and `state_dir` to its parent. Give each worker the same DB path. Worktree and merge checks use the Git common directory saved at `init`, so with an absolute `--db` path they work from any directory.
 4. On pickup, reuse the saved DB path and open the existing Run with `status <run-id>`. Reconcile its worker handles, worktrees, unprocessed events, and pending questions before reserving anything. The DB path defaults to `~/.local/state/default-stack/team-up/<repo-id>.db`. The ID is the first 16 hex digits of the SHA-256 of the real path returned by `git rev-parse --path-format=absolute --git-common-dir`.
@@ -45,7 +45,7 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 
 #### Codex 워커의 수동 재개
 
-활성 Codex CLI 코디네이터가 사용자의 지시를 받은 경우에 사용한다. 같은 Codex 자격 증명 환경과 세션, worktree, 브랜치가 필요하다. 질문 답변과 완료된 PR의 후속 작업에는 기존 `begin` 절차를 사용한다. Claude CLI·Desktop, Cursor print, agy 코디네이터는 각 호스트의 기존 절차를 따른다.
+활성 Codex CLI 코디네이터가 사용자의 지시를 받은 경우에 사용한다. 같은 Codex 자격 증명 환경과 세션, worktree, 브랜치가 필요하다. 질문 답변과 완료된 PR의 후속 작업에는 기존 `begin` 절차를 사용한다. Claude CLI·Desktop, Cursor 편집기, Grok Build, agy 코디네이터는 각 호스트의 기존 절차를 따른다.
 
 1. `begin`으로 첫 턴을 연다. 기존 brief를 접근이 제한된 파일에 저장하고, 워커가 실행할 검사 명령마다 `--verify-command`를 준다. 편집 Task의 경로가 제한된 Git 검사 명령도 여기에 포함한다. 다음 명령을 호스트에서 승인된 셸 작업으로 실행하고 셸 핸들을 저장한다.
 
@@ -84,7 +84,7 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 
 #### 정상 미완료 턴 자동 재개
 
-활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Cursor print, agy print 워커가 지원된다. Claude, Cursor, agy의 자동 재개는 링크된 worktree에서 사용한다. 질문과 완료 후 후속 작업은 `begin`으로 연다. Claude Desktop, agy, Cursor 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
+활성 Codex CLI 코디네이터에서 Run을 만들 때 사용자가 동의하면 `run-create --auto-continue`를 사용한다. 기본값은 꺼짐이다. Codex `exec`, Claude CLI `stream-json`, Grok Build `stream-json`, agy print 워커가 지원된다. Claude, Grok Build, agy의 자동 재개는 링크된 worktree에서 사용한다. 질문과 완료 후 후속 작업은 `begin`으로 연다. Claude Desktop, agy, Cursor 편집기, Grok Build 코디네이터에서는 각 호스트의 기존 절차를 사용한다.
 
 1. `begin`으로 첫 턴을 연다. 기존 brief를 비공개 파일에 저장한다. 호스트 실행 승인을 받은 셸에서 `worker-turn`을 시작한다. 각 승인된 검사 명령을 `--verify-command`로 전달한다.
 
@@ -93,7 +93,7 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
      --brief-file "$brief_file" --verify-command "$approved_check"
    ```
 
-   Claude에는 아래 [Claude CLI 절차](#claude-worker)의 도구 허용 규칙을 항목별로 `--claude-allow-tool`로 전달한다. 거부 규칙은 `--claude-deny-tool`, 실행 설정 파일은 `--claude-settings`로 전달한다. Cursor는 아래 [Cursor print 권한 절차](#cursor-worker)를 따른다. 토큰으로 재개할 때 래퍼가 기존 검사 명령과 워커 실행 설정을 재사용한다. 질문에 답해 `begin`으로 후속 턴을 열 때도 `worker-turn`에 새 턴 번호, brief 파일, 실행 설정을 전달한다.
+   Claude에는 아래 [Claude CLI 절차](#claude-worker)의 도구 허용 규칙을 항목별로 `--claude-allow-tool`로 전달한다. 거부 규칙은 `--claude-deny-tool`, 실행 설정 파일은 `--claude-settings`로 전달한다. `cursor` 워커는 아래 [Grok Build 권한 절차](#cursor-worker)를 따른다. 토큰으로 재개할 때 래퍼가 기존 검사 명령과 워커 실행 설정을 재사용한다. 질문에 답해 `begin`으로 후속 턴을 열 때도 `worker-turn`에 새 턴 번호, brief 파일, 실행 설정을 전달한다.
 
 2. `worker-reconcile "$dispatch" --turn 1`로 PID와 종료를 조정한다. 래퍼가 실제 종료 코드와 두 스트림의 EOF를 기록한다. `status`의 `worker_exits`에서 판독 결과와 증거 디렉터리를 확인한다. exit 0, 현재 세션의 정상 결과, 완료 보고·질문·권한 차단·오류가 없는 미완료 턴에 예약이 생긴다. stderr의 일반 경고는 정상 결과를 유지한다. 예약은 Task와 worktree를 보유하고 실행 슬롯을 돌려준다.
 
@@ -121,7 +121,7 @@ Pass the absolute DB path in the prompt. Use the saved thread ID every time and 
 | --- | --- | --- |
 | Claude | 꺼짐 | 기존 `json` 런처의 실패는 수동으로 처리한다. 단계 2의 `worker-turn` 스트림에서 현재 턴의 최종 429와 일치하는 구조화 창이 있으면 후보로 표시한다. |
 | Codex | 꺼짐 | `exec --json`의 날짜·분 단위 현지 시각은 안내에 사용한다. App Server의 같은 계정·제공자·모델 버킷 재조회는 어댑터 계약과 fixture로 검증했다. |
-| Cursor | 꺼짐 | 명시적인 사용량 소진 신호는 수동 조치로 표시한다. |
+| Grok Build (`cursor`) | 꺼짐 | `grok usage --json`에서 플랜의 사용률과 리셋 시각을 확인한다. 이 조회는 실패 턴의 계정이나 모델 버킷을 확인하지 못한다. |
 | agy | 꺼짐 | 초기화 API의 HTTP 429는 시작 오류다. 구독 한도 신호와 리셋 시각은 미검증이다. |
 
 마스킹한 정상·모의 fixture를 통과했다. 실제 CLI 한도 신호 확인은 네 CLI 모두 자연 발생한 headless 실패 기록 0건이다. 자동 예약 활성 워커는 0개다. 활성화하려면 지원 버전의 자연 발생 headless 실패를 출력, 인증 유형, 관찰 시각, 종료 코드와 함께 마스킹해 보관한다. 해당 워커·버전·신호를 [허용 목록](../skills/team-up/scripts/team_up_limits.py)에 등록하고, 실제 실패 턴에 계정·제공자·모델 버킷을 연결할 수 있는 호스트 어댑터를 검증한다. Claude 계정의 기존 `json` 런처에 적용하려면 스트림의 세션 ID와 권한·종료 결과 보존부터 검증한다.
@@ -140,7 +140,7 @@ agy
 
 Use the same DB commands as the Claude and Codex hosts. Open the Run with `init`, `run-create`, and `task-create`. Dispatch workers with `reserve`, `begin`, and `started`. Track work with `wait`, `ack`, `status`, `turn-ended`, and `exited`. Finish with `delivered` and `cleanup`.
 
-Use the worker procedures below for Codex, Claude, Cursor, or agy Tasks. Side sessions and `Agent` with `isolation: worktree` are available only in the Claude desktop app's Code tab.
+Use the worker procedures below for Codex, Claude, Grok Build, or agy Tasks. Side sessions and `Agent` with `isolation: worktree` are available only in the Claude desktop app's Code tab.
 
 Launch workers as background shell jobs. Save each worker's execution handle, PID and process start identity, and output and exit-status file paths. Poll with `wait <run-id> --timeout 30` and the saved handles. After each return, reconcile questions, `done` reports, and exits, then pass the returned cursor to `ack`. Record `exited` only after confirming the actual exit code. There is no host notification; worker completion does not start a new coordinator turn.
 
@@ -154,18 +154,18 @@ Name the Run ID and absolute DB path when picking up. On restart, check `status`
 
 ### Cursor coordinator
 
-Use the Cursor editor Agent chat, or the interactive agent CLI, in the target repository.
+Use the Cursor editor Agent chat or start interactive Grok Build with `grok --cwd "$repo"` in the target repository.
 
-Use the same DB commands as the Claude, Codex, and agy hosts. Open the Run with `init`, `run-create`, and `task-create`. Dispatch workers with `reserve`, `begin`, and `started`. Track work with `wait`, `ack`, `status`, `turn-ended`, and `exited`. Finish with `delivered` and `cleanup`.
+Use the same DB commands as the Claude, Codex, and agy hosts. Open the Run with `init`, `run-create`, and `task-create`. Dispatch workers with `reserve` and `begin`. Launch `cursor` with `worker-turn` and use `worker-reconcile` to record its session and exit. Use `started`, `turn-ended`, and `exited` for workers managed without the wrapper. Track work with `wait`, `ack`, and `status`. Finish with `delivered` and `cleanup`.
 
 Launch `claude`, `codex`, `cursor`, and `agy` workers as background shell jobs in the prepared worktree. Save each worker's PID and process start identity, and the paths of its output and exit-status files. Poll with `wait <run-id> --timeout 30`. After each return, reconcile questions, `done` reports, and exits, then pass the returned cursor to `ack`. Record `exited` only after confirming the actual exit code. There is no host notification. Worker completion does not start a new coordinator turn.
 
 Background shell job survival in the Cursor editor agent is unverified.
 
-Keep the coordinator turn active while workers run when possible. If you end the turn, save the chat ID. `agent ls` lists chats. Resume that chat and name the Run ID and the absolute DB path.
+Keep the coordinator turn active while workers run when possible. If you end a Grok Build turn, save its session ID. In the target repository, `grok sessions list` lists recent sessions. Resume the coordinator session and name the Run ID and absolute DB path. In the Cursor editor, reopen the saved Agent chat.
 
 ```sh
-agent --resume "$chat_id"
+grok --cwd "$repo" --resume "$session_id"
 ```
 
 On restart, check `status`, verify each worker using its saved PID and process start identity, and read its saved output and exit-status files. Keep the slot reserved while liveness is unknown.
@@ -334,37 +334,38 @@ After each turn, the coordinator must check JSON `permission_denials` and the co
 
 ### Cursor worker
 
-Launch the worker from a coordinator-owned background job in the prepared worktree.
+Use `cursor` as the Task's worker type and install the official `grok` binary on the coordinator's PATH. Sign in with `grok login`. Finish any active legacy Cursor turns with their original launcher before updating. Existing Cursor CLI session IDs cannot be resumed by Grok Build. Use a fresh Dispatch for the Task.
 
-```sh
-agent -p --trust --workspace "$worktree" --output-format stream-json "$brief"
+Review the prepared worktree's Grok configuration and hooks before authorizing its launch. Add the worker's approved commands to `.grok/config.toml` at the worktree root. Keep per-Dispatch rules out of the patch with `/.grok/config.toml` in the Git common directory's `info/exclude`. Keep the evidence file in the worktree at an excluded path for `done --evidence-file`.
+
+```toml
+[permission]
+allow = [
+  "Bash(/absolute/python /absolute/team_up.py --db /absolute/run.db *)",
+  "Bash(git --no-optional-locks status *)",
+  "Bash(git --no-pager diff *)",
+  "Bash(scripts/verify)",
+]
 ```
 
-Do not use the CLI worktree option. That option creates a separate worktree under `~/.cursor/worktrees`. Never use the force-allow or run-everything flags. Never pass an API key flag. Workers use the user's own `agent` login.
+Use the exact absolute Python, script, and DB paths from the worker brief. Narrow the allow rules to the approved commands for the Task. A matching deny rule takes precedence. Grok Build also loads trusted `.claude/settings.json` permission rules. In the local probe, neither trust nor an allow rule in `.cursor/cli.json` approved a shell call.
 
-The first stream-json line is a system event with subtype `init`. It carries `session_id`, `model`, `permissionMode`, and `cwd`. Save `session_id` with `started --session`. The last line is a result event with subtype `success`, `is_error`, and `session_id`. A failure is a non-zero exit. The stream can end without a result event.
-
-Resume in the same worktree.
+Run `worker-turn` after `begin` and use `worker-reconcile` after the shell job exits. The launcher uses the following invocation in the assigned worktree. `--trust` loads the reviewed project rules. The CLI uses its own login and applies any configured OS sandbox.
 
 ```sh
-agent -p --resume "$session_id" --trust --workspace "$worktree" --output-format stream-json "$brief"
+grok --cwd "$worktree" --trust --permission-mode dontAsk --no-memory \
+  --output-format stream-json -p < "$brief_file"
 ```
 
-`agent -p --resume` with the saved `session_id` continued the same session. Every stream-json event, including the system init event, carried the original `session_id`, and the worker kept the earlier turn's context.
+For a follow-up use the same worktree and add `--resume "$session_id"` before `-p`. The wrapper supplies the saved session ID. Use the normal [automatic resume procedure](#정상-미완료-턴-자동-재개) for an opted-in Codex CLI Run.
 
-Print mode follows the same allow and deny rules and cannot prompt. Writes inside the workspace are allowed. Absence of a Write rule did not block a write outside the workspace. Put per-worker allow rules in the worktree's `.cursor/cli.json`. That file is a project file, and only permissions can be set at project level. Add `/.cursor/cli.json` to the Git common directory's `info/exclude` so the file never lands in a commit. Do not edit the user's global CLI config.
+Grok Build 2.0.6 (945b2101f8a1, public 1.0.97, unified) emitted `system.init` with a UUID in `session_id`. `tool_call.started` and `tool_call.completed` carried the same session and call IDs. The final `result.success` had `is_error: false`. An explicit deny produced `tool_call.function.result.error.rejected: true` even when the CLI ended with a successful result and exit 0. A call requiring interactive approval produced the same rejection and a `permission required:` diagnostic when no final result was emitted. An unknown resume ID failed with exit 1 and `Error: No session found with ID:`.
 
-`Shell(commandBase)` uses the first token as `commandBase`. `Shell(command:args)` uses globs. `Read(path)` and `Write(path)` take a path. A relative path is workspace-scoped. An absolute path reaches outside the workspace. `WebFetch(domain)` names a domain. Deny takes precedence.
+The saved session state is under `~/.grok/agent-host/sessions/<uuid>/` or the equivalent directory under `GROK_HOME`. The wrapper checks `session.sqlite` and the worktree in `meta.json` before resume. It also checks the execution settings, including permission rules, remembered grants, sandbox profiles, hook definitions, and the file named by `GROK_CONFIG_PATH`. Each launch explicitly trusts the reviewed worktree, so changes to the shared folder trust registry do not invalidate an otherwise identical launch. A resumed turn keeps the original `session_id` and prior context. A successful turn with a rejected tool call cannot auto-resume.
 
-Use `Shell($python:$script *)` for the DB prefix. With the absolute Python path and the absolute `team_up.py` path, that rule in the worktree's `.cursor/cli.json` allowed the worker's `team_up.py` calls. Those calls wrote the DB outside the workspace in the default permission mode. Use `Shell(git:--no-pager diff *)` and `Shell(git:--no-optional-locks status *)` for Diff. Use a `Shell(scripts/verify)` rule for Verify.
+Tool approvals and OS sandbox policy apply independently. The `workspace` sandbox applies filesystem restrictions, so check that the approved profile permits the external state DB and its SQLite sidecar files before launching. Under a Codex shell that already had an OS sandbox, Grok Build refused to apply its own `workspace` profile and exited 1. The same profile initialized from a host shell outside that sandbox. [Grok Build sandbox profiles](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/18-sandbox.md)
 
-Cursor has no `permission_denials` field. After each turn the coordinator checks the stream-json `tool_call` events and the DB writes.
-
-In agent 2026.11.22, print mode does not wait for approval. This is observed behavior, not documented behavior. A call that needs approval appears as an `interaction_query` request event, for example `webFetchRequestQuery` with `skipApproval` false, and then a response event whose result is rejected with reason `User Rejected`. The `tool_call` completed event carries the same rejected result. In this run a `WebFetch(cursor.com)` allow rule in `.cursor/cli.json` did not approve `https://cursor.com/terms-of-service`. The same run approved `https://cursor.com/docs/cli/headless`. A Shell call that matches no allow rule is not sent as an `interaction_query`. Its `tool_call` completed event carries rejected with an empty reason. In this run the file edit tool wrote `/tmp/build_ev.py` outside the workspace with no `Write` rule.
-
-Put the evidence file inside the worktree under an excluded path and pass it with `done --evidence-file`.
-
-`review-main` placement is supported by the Codex and Claude procedures below.
+Use the Codex or Claude procedure for `review-main` placement.
 
 ## Review the live patch in the main checkout
 
@@ -482,4 +483,4 @@ Use a positive whole number with `--watch` to keep the board current. When every
 
 Run on a single machine in one local repository. Keep the coordinator's watch scoped to one Run. Coordination in the Codex Desktop app and Codex App Server is unverified and unsupported. Codex shell-session survival across coordinator exit, maximum Codex shell wait, CLI background `wait` auto-wake, and live desktop takeover of external Codex threads remain unverified. agy auto-wake (background task wake, timers, `/swarm`, and `agy acp`) is unverified. In agy, Auto mode without `--sandbox` can bypass the command sandbox. Independent worker limits and WAL lock wait with dozens of workers also remain unverified. For the Orca migration, the user controls when to disable `~/.agents/skills/orchestration`.
 
-Use official, unmodified `claude`, `codex`, `agent`, and `agy` binaries. team-up never reads, copies, or passes another tool's credentials. Each tool signs in through its own login. One user runs team-up on that user's own repositories. Do not use shared accounts. `run-create --claude-slots` caps concurrent Claude workers. The default is 2 and the maximum is 3. See Terms basis in the README Team-up section. Background shell job survival in the Cursor editor agent is unverified.
+Use official, unmodified `claude`, `codex`, `grok`, and `agy` binaries. team-up never reads, copies, or passes another tool's credentials. Each tool signs in through its own login. One user runs team-up on that user's own repositories. Do not use shared accounts. `run-create --claude-slots` caps concurrent Claude workers. The default is 2 and the maximum is 3. See Terms basis in the README Team-up section. Background shell job survival in the Cursor editor agent is unverified.

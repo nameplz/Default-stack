@@ -23,7 +23,6 @@ SNAPSHOT_STATES = {
 
 CODEX_LIMIT = re.compile(r"^You(?:['’]ve| have) hit your usage limit(?:\.| for )", re.I)
 CLAUDE_LIMIT = re.compile(r"^You(?:['’]ve| have) hit your (?:5-hour|weekly|7-day|usage) limit\b", re.I)
-CURSOR_LIMIT = re.compile(r"^(?:ActionRequiredError: )?You(?:['’]re| are) out of usage\.?$", re.I)
 AUTH = re.compile(r"^(?:invalid api key|authentication (?:failed|required)|unauthorized|not logged in)\b", re.I)
 BILLING = re.compile(
     r"^(?:quota exceeded|insufficient[_ ]quota|billing (?:error|required)|"
@@ -203,12 +202,6 @@ def classify_usage_exit(path, worker, report, zone=None):
                 match = codex_signal(events, report, zone) if worker == "codex" else claude_signal(events, report)
                 if match:
                     return match
-        if worker == "cursor" and report["code"] > 0 and terminal != "result.success":
-            with (path / "stderr.log").open(encoding="utf-8", errors="replace") as stream:
-                for line in stream:
-                    if CURSOR_LIMIT.fullmatch(line.strip()):
-                        return {"kind": "usage-limit-candidate", "signal": "cursor-usage-limit",
-                                "action_reason": "reset-missing"}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
     return {"kind": "other"}
