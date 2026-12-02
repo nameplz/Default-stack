@@ -24,4 +24,4 @@ Run `"$helper" drive "$sandbox" pr-follow-up` after launch and doctor.
 ## Gotchas
 
 - The fake CLI serves fixture data and rejects unexpected arguments. This journey exercises PR state transitions with no GitHub connection.
-- See [PR registration and policy](../../../../plugin/skills/team-up/scripts/team_up.py#L576), [sync and arm](../../../../plugin/skills/team-up/scripts/team_up.py#L763), and [the coordinator guide](../../../../plugin/references/team-up.md#L289).
+- See [PR registration and policy](../../../../plugin/skills/team-up/scripts/team_up_pr.py#L114), [sync and arm](../../../../plugin/skills/team-up/scripts/team_up_pr.py#L336), and [the coordinator guide](../../../../plugin/references/team-up.md#L442).

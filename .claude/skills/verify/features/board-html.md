@@ -24,4 +24,4 @@ Run `"$helper" drive "$sandbox" board-html` after launch and doctor.
 
 - Delivery moves the Task from review to done. The watcher finishes once all Tasks are in the done group.
 - A waiting question with `stop` recorded stays in 내 차례 on the HTML board. The questions journey checks that page. This journey does not create that Dispatch.
-- See [HTML writing and watch](../../../../plugin/skills/team-up/scripts/team_up.py#L1722) and [the coordinator guide](../../../../plugin/references/team-up.md#L304).
+- See [HTML writing and watch](../../../../plugin/skills/team-up/scripts/team_up_board.py#L463) and [the coordinator guide](../../../../plugin/references/team-up.md#L463).
