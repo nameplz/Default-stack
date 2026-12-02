@@ -23,4 +23,4 @@ Run `"$helper" drive "$sandbox" run-notes` after launch and doctor.
 ## Gotchas
 
 - The size limit counts UTF-8 bytes in the brief. The database retains full notes.
-- See [note storage and brief formatting](../../../../plugin/skills/team-up/scripts/team_up.py#L383) and [the coordinator guide](../../../../plugin/references/team-up.md#L99).
+- See [note storage and brief formatting](../../../../plugin/skills/team-up/scripts/team_up.py#L93) and [the coordinator guide](../../../../plugin/references/team-up.md#L191).
