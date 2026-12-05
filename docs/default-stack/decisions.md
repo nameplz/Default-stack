@@ -57,6 +57,7 @@
 | `init`은 스키마 v3 DB를 제자리에서 v4로 마이그레이션하고, v3 DB에 다른 명령을 실행하면 `init` 실행을 안내. v2 이하 DB는 기존과 같이 새 `--db` 경로 요구 | 사용자 선택: 기존 Run 이력을 보존하면서 v4로 전환. v4에서 추가한 `agy` 워커 유형은 후속 스키마에도 포함 |
 | Claude 워커용 `done --evidence-file <path>` 플래그 추가 및 해당 명령 접두사 허용 | Claude print 모드가 `--evidence "$(cat file)"` 명령 치환을 거부함 |
 | `cursor` Task는 Grok Build CLI로 실행 | 저장된 Task와 스키마를 유지한다. 새 실행기는 `grok -p`와 Grok 세션 저장소를 사용한다. 이전 Cursor CLI 세션은 원래 실행기에서 마무리한다. Cursor 편집기 플러그인과 대화 코디네이터는 계속 지원한다. Claude 동시 슬롯은 `run-create --claude-slots`이고 기본값은 2, 최대값은 3이다 |
+| `task-create`에 선택 옵션 `--model`과 `--effort`를 추가하고 스키마 v9(`tasks.model`, `tasks.effort`)로 저장한다. 미지정 시 NULL로 두고 각 워커 CLI에 플래그를 넘기지 않아 기본값을 유지한다. 지정 시 `claude`·`agy`는 `--model`/`--effort`, `codex`는 `--model`/`-c model_reasoning_effort=<JSON 문자열>`, `cursor`는 `--model`/`--reasoning-effort`로 전달하고 컨텍스트 해시에 포함한다 | 4개 워커 모두 Task 단위로 모델과 추론 강도를 제어하면서 기존 기본 동작과 v8 컨텍스트 해시 호환성을 유지한다. 모델이나 추론 강도가 바뀐 Task의 동일 세션 재개는 컨텍스트 불일치로 거부한다 |
 
 ## 후보
 

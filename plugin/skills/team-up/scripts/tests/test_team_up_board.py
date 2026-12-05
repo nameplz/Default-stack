@@ -143,9 +143,54 @@ class ClosedFailureBoardTest(TeamUpTest):
             self.assertIn(f'<p class="fact">{fact}</p>', html)
 
 
+class ModelEffortBoardTest(TeamUpTest):
+    def test_board_renders_model_and_effort_in_text_json_and_html(self):
+        run = self.run_create()
+        plain_task = self.task(run, "Default worker", worker="codex")
+        model_task = self.task(run, "Model only", "--model", "claude-sonnet-4-6", worker="claude")
+        effort_task = self.task(run, "Effort only", "--effort", "high", worker="cursor")
+        both_task = self.task(run, "Both set", "--model", "gemini-4-carbon-low", "--effort", "low", worker="agy")
+        escaped_task = self.task(run, "Escaped meta", "--model", "<m&1>", "--effort", 'hi"x"', worker="agy")
+
+        payload = self.invoke("board", run, "--json")
+        cards = {item["task_id"]: item for group in payload["groups"] for item in group["tasks"]}
+        self.assertNotIn("model", cards[plain_task])
+        self.assertNotIn("effort", cards[plain_task])
+        self.assertEqual(cards[model_task]["model"], "claude-sonnet-4-6")
+        self.assertNotIn("effort", cards[model_task])
+        self.assertNotIn("model", cards[effort_task])
+        self.assertEqual(cards[effort_task]["effort"], "high")
+        self.assertEqual((cards[both_task]["model"], cards[both_task]["effort"]), ("gemini-4-carbon-low", "low"))
+        self.assertEqual((cards[escaped_task]["model"], cards[escaped_task]["effort"]), ("<m&1>", 'hi"x"'))
+
+        text = subprocess.run([*self.command, "board", str(run)], cwd=self.cwd,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn(f"  #{plain_task} codex Default worker  대기열", text.stdout)
+        self.assertIn(f"  #{model_task} claude (claude-sonnet-4-6) Model only  대기열", text.stdout)
+        self.assertIn(f"  #{effort_task} cursor (high) Effort only  대기열", text.stdout)
+        self.assertIn(f"  #{both_task} agy (gemini-4-carbon-low · low) Both set  대기열", text.stdout)
+
+        page = self.db.parent / "model-effort.html"
+        self.invoke("board", run, "--html", page)
+        html = page.read_text(encoding="utf-8")
+        self.assertIn(f'<div class="task-meta"><strong>#{plain_task}</strong> codex</div>', html)
+        self.assertIn(f'<div class="task-meta"><strong>#{model_task}</strong> claude (claude-sonnet-4-6)</div>', html)
+        self.assertIn(f'<div class="task-meta"><strong>#{effort_task}</strong> cursor (high)</div>', html)
+        self.assertIn(
+            f'<div class="task-meta"><strong>#{both_task}</strong> agy (gemini-4-carbon-low · low)</div>',
+            html,
+        )
+        self.assertIn(
+            f'<div class="task-meta"><strong>#{escaped_task}</strong> agy (&lt;m&amp;1&gt; · hi&quot;x&quot;)</div>',
+            html,
+        )
+
+
 def load_tests(loader, standard_tests, pattern):
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(TeamUpBoardTest))
     suite.addTests(loader.loadTestsFromTestCase(StoppedQuestionBoardTest))
     suite.addTests(loader.loadTestsFromTestCase(ClosedFailureBoardTest))
+    suite.addTests(loader.loadTestsFromTestCase(ModelEffortBoardTest))
     return suite

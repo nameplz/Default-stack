@@ -124,6 +124,8 @@ Create a Task with `--worker cursor` to run Grok Build using its own login. Exis
 
 Create a Task with `--worker agy` to run Antigravity in a linked worktree. Use the saved conversation ID for question and instruction follow-ups. See the [agy worker procedure](plugin/references/team-up.md#agy-worker).
 
+Pass `--model <model>` and `--effort <level>` to `task-create` to set a per-Task model or reasoning effort. Omit either flag to keep the worker CLI's default. The launcher passes `--model` to all four workers, `--effort` to Claude and agy, `-c model_reasoning_effort=<quoted>` to Codex, and `--reasoning-effort` to Grok Build. Both values are part of the resume context hash and appear next to the worker name on the board.
+
 Terms basis:
 
 - [Anthropic legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) says OAuth authentication is intended exclusively for purchasers of Claude Free, Pro, Max, Ultra, Team, and Enterprise subscription plans and is designed to support ordinary use of Claude Code and other native Anthropic applications. It says Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users. It says advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK.
@@ -152,7 +154,7 @@ Usage-limit resume reserves a worker only for a confirmed limit, and only on a R
 
 On an `--auto-continue` Run, a successful incomplete turn can be reserved even with ordinary stderr warnings. `wait` returns when another Dispatch ends and frees a Run slot. A Codex turn whose reservation expired or failed before start approval can be reserved again with `resume-same`. If the host wrapper disconnected, confirm the recorded process is gone, then close the turn with `exited --stopped`. The steps are in [resume and exit recovery](plugin/references/team-up.md#codex-워커의-수동-재개).
 
-Run state uses schema v8. Run `init` once on the existing absolute path to migrate a v3, v4, v5, v6, or v7 DB. Pass the same `--db` if you use a custom path. Other commands on one of those DBs stop and print ``v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.`` Before the switch, confirm a running v6 worker has exited with the previous CLI and reconcile its state. Back up the SQLite files, then switch the coordinator and worker CLIs together. To go back, use that backup with the previous CLI. For a v2 or older DB, keep it for Run history and run `init` on a new absolute path.
+Run state uses schema v9. Run `init` once on the existing absolute path to migrate a v3, v4, v5, v6, v7, or v8 DB. Pass the same `--db` if you use a custom path. Other commands on one of those DBs stop and print ``v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다.`` Before the switch, confirm a running v6 worker has exited with the previous CLI and reconcile its state. Back up the SQLite files, then switch the coordinator and worker CLIs together. To go back, use that backup with the previous CLI. For a v2 or older DB, keep it for Run history and run `init` on a new absolute path.
 
 ## Development
 

@@ -36,9 +36,18 @@ POLICY_SETTINGS = {
 }
 
 
+def task_options(task, base=None):
+    options = {key: value for key, value in (base or {}).items() if key not in ("model", "effort")}
+    if task["model"] is not None:
+        options["model"] = task["model"]
+    if task["effort"] is not None:
+        options["effort"] = task["effort"]
+    return options
+
+
 def worker_context(worker, dispatch, options):
     if worker == "codex":
-        return host_context()
+        return host_context(options)
     name = "grok" if worker == "cursor" else worker
     executable = shutil.which(name)
     if executable is None:
@@ -175,7 +184,7 @@ def check_worker_session(worker, home, session, directory):
 
 def worker_command(worker, binary, dispatch, state_dir, git_dir, session, options):
     if worker == "codex":
-        return codex_command(binary, dispatch, state_dir, git_dir, session)
+        return codex_command(binary, dispatch, state_dir, git_dir, session, options)
     if dispatch["review_main"]:
         raise StateError("use the existing review-main launcher for this worker")
     if worker == "agy":
@@ -186,6 +195,10 @@ def worker_command(worker, binary, dispatch, state_dir, git_dir, session, option
         command = [str(binary), "--sandbox", "--disable-slash-commands", "--mode", "accept-edits",
                    "--settings", settings,
                    "--output-format", "stream-json", "--print-timeout", "1800s"]
+        if options.get("model"):
+            command += ["--model", options["model"]]
+        if options.get("effort"):
+            command += ["--effort", options["effort"]]
         for directory in dict.fromkeys((state_dir, Path(__file__).resolve().parent, git_dir)):
             command += ["--add-dir", str(directory)]
         if session is not None:
@@ -194,10 +207,18 @@ def worker_command(worker, binary, dispatch, state_dir, git_dir, session, option
     if worker == "cursor":
         command = [str(binary), "--cwd", dispatch["worktree"], "--trust", "--permission-mode", "dontAsk",
                    "--no-memory", "--output-format", "stream-json"]
+        if options.get("model"):
+            command += ["--model", options["model"]]
+        if options.get("effort"):
+            command += ["--reasoning-effort", options["effort"]]
         if session is not None:
             command += ["--resume", session]
         return command + ["-p"]
     command = [str(binary), "-p", "--verbose", "--output-format", "stream-json"]
+    if options.get("model"):
+        command += ["--model", options["model"]]
+    if options.get("effort"):
+        command += ["--effort", options["effort"]]
     if options.get("settings"):
         command += ["--settings", options["settings"]]
     for key, flag in (("allow", "--allowedTools"), ("deny", "--disallowedTools")):
