@@ -171,8 +171,9 @@ class TeamUpTest(unittest.TestCase):
             """)
             if version >= 4:
                 db.execute("UPDATE tasks SET worker = 'agy' WHERE id = 11")
-            if version == 5:
-                db.executescript(runpy.run_path(str(SCRIPT.with_name("team_up_db.py")))["V5_SCHEMA"])
+            if version >= 5:
+                db_module = runpy.run_path(str(SCRIPT.with_name("team_up_db.py")))
+                db.executescript(db_module["V5_SCHEMA"])
                 db.executescript("""
                     UPDATE runs SET notes_version = 1 WHERE id = 7;
                     INSERT INTO run_notes VALUES (13, 7, 'Legacy note', 'recorded');
@@ -180,6 +181,12 @@ class TeamUpTest(unittest.TestCase):
                     CREATE TRIGGER tasks_guard_goal BEFORE UPDATE OF goal ON tasks
                     WHEN NEW.goal = '' BEGIN SELECT RAISE(ABORT, 'expected a goal'); END;
                 """)
+            if version >= 6:
+                db.execute(f"ALTER TABLE runs ADD COLUMN {db_module['CLAUDE_SLOTS_COLUMN']}")
+            if version >= 7:
+                db.executescript(db_module["V7_SCHEMA"])
+            if version >= 8:
+                db.executescript(db_module["V8_SCHEMA"])
             db.execute("INSERT INTO repository VALUES (1, ?)", (str(Path(repo_common_dir).resolve()),))
 
     def task(self, run, goal, *constraints, worker="codex"):
@@ -487,7 +494,7 @@ class TeamUpTest(unittest.TestCase):
     def test_only_init_creates_or_changes_journal(self):
         self.invoke("run-create", "--goal", "Run", "--slots", 1, expected=1)
         self.assertFalse(self.db.exists())
-        self.assertEqual(self.invoke("init")["schema_version"], 8)
+        self.assertEqual(self.invoke("init")["schema_version"], 9)
         with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
@@ -676,18 +683,20 @@ class TeamUpTest(unittest.TestCase):
     def assert_init_upgrades_legacy_db(self, version):
         self.create_legacy_db(version)
         denied = self.invoke("status", 7, expected=1)
-        self.assertIn("v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.", denied.stderr)
+        self.assertIn("v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다.", denied.stderr)
         with closing(sqlite3.connect(self.db)) as db:
             original_rows = [line for line in db.iterdump() if line.startswith("INSERT INTO ")]
         upgraded_rows = []
         for line in original_rows:
             if line.startswith('INSERT INTO "runs"'):
                 line = line[:-2] + (",0" if version < 5 else "") + ",2,0);"
+            elif line.startswith('INSERT INTO "tasks"'):
+                line = line[:-2] + ",NULL,NULL);"
             elif version < 5 and line.startswith('INSERT INTO "dispatches"'):
                 line = line[:-2] + ",NULL,NULL,NULL,NULL,NULL);"
             upgraded_rows.append(line)
 
-        self.assertEqual(self.invoke("init")["schema_version"], 8)
+        self.assertEqual(self.invoke("init")["schema_version"], 9)
         status = self.invoke("status", 7)
         self.assertEqual(status["run"]["claude_slots"], 2)
         self.assertEqual(status["run"]["notes_version"], int(version == 5))
@@ -696,8 +705,11 @@ class TeamUpTest(unittest.TestCase):
         self.assertIsNone(status["dispatches"][0]["notes_version"])
         for field in ("progress_text", "progress_step", "progress_total", "progress_at"):
             self.assertIsNone(status["dispatches"][0][field])
+        for task in status["tasks"]:
+            self.assertIsNone(task["model"])
+            self.assertIsNone(task["effort"])
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertIn("tasks_run", [row[1] for row in db.execute("PRAGMA index_list(tasks)")])
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
@@ -708,7 +720,7 @@ class TeamUpTest(unittest.TestCase):
                 with self.assertRaisesRegex(sqlite3.IntegrityError, "expected a goal"):
                     db.execute("UPDATE tasks SET goal = '' WHERE id = 19")
 
-        self.assertEqual(self.invoke("init")["schema_version"], 8)
+        self.assertEqual(self.invoke("init")["schema_version"], 9)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual([line for line in db.iterdump() if line.startswith("INSERT INTO ")], upgraded_rows)
         self.assertEqual(self.invoke("note", 7, "Use the existing checklist")["notes_version"],
@@ -857,7 +869,7 @@ class TeamUpTest(unittest.TestCase):
         self.create_legacy_db(3)
         result = self.invoke("status", 7, expected=1)
         self.assertIn("schema version 3", result.stderr)
-        self.assertIn("v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.", result.stderr)
+        self.assertIn("v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다.", result.stderr)
         self.assertIn(str(self.db), result.stderr)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
@@ -1621,9 +1633,9 @@ class TeamUpTest(unittest.TestCase):
         self.assertEqual([event["id"] for event in second["events"]], [last_event - 1])
         self.assertEqual(second["cursor"], last_event)
 
-    def test_status_on_v3_through_v7_asks_for_init_on_the_same_file(self):
-        guidance = "v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다."
-        for version in (3, 4, 5, 6, 7):
+    def test_status_on_v3_through_v8_asks_for_init_on_the_same_file(self):
+        guidance = "v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다."
+        for version in (3, 4, 5, 6, 7, 8):
             with self.subTest(version=version):
                 self.db.unlink(missing_ok=True)
                 self.create_legacy_db(version)
@@ -1634,6 +1646,62 @@ class TeamUpTest(unittest.TestCase):
                 self.assertNotIn("new --db path", result.stderr)
                 with closing(sqlite3.connect(self.db)) as db:
                     self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
+
+    def test_init_upgrades_v8_to_v9_and_preserves_tasks_and_resume_attempts(self):
+        self.create_legacy_db(8)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE runs SET auto_continue = 1 WHERE id = 7")
+            db.execute(
+                """INSERT INTO resume_attempts (dispatch_id, from_turn, next_turn, trigger, mode,
+                resume_after, deadline, state, session, worktree, branch, confirmed_head)
+                VALUES (29, 2, 3, 'normal-incomplete', 'auto', 100, 200, 'pending',
+                'session-29', '/tmp/wt', 'worker', 'deadbeef')"""
+            )
+        denied = self.invoke("status", 7, expected=1)
+        self.assertIn("v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다.", denied.stderr)
+        upgraded = self.invoke("init")
+        self.assertEqual(upgraded["schema_version"], 9)
+        self.assertEqual(self.invoke("init"), upgraded)
+        status = self.invoke("status", 7)
+        self.assertEqual([(t["id"], t["model"], t["effort"]) for t in status["tasks"]],
+                         [(11, None, None), (19, None, None)])
+        self.assertEqual(len(status["resume_attempts"]), 1)
+        self.assertEqual(status["resume_attempts"][0]["session"], "session-29")
+        created = self.invoke("task-create", 7, "--worker", "agy", "--goal", "Use model",
+                              "--scope", "src/", "--evidence", "Show tests",
+                              "--model", "gemini-4-carbon-low", "--effort", "low")
+        self.assertEqual((created["model"], created["effort"]), ("gemini-4-carbon-low", "low"))
+
+    def test_task_create_model_and_effort_options(self):
+        run = self.run_create()
+        self.invoke("task-create", run, "--worker", "codex", "--goal", "Bad model",
+                    "--scope", "src/", "--evidence", "Show tests", "--model", "   ", expected=2)
+        self.invoke("task-create", run, "--worker", "codex", "--goal", "Bad effort",
+                    "--scope", "src/", "--evidence", "Show tests", "--effort", "", expected=2)
+        cases = (
+            ("codex", None, None),
+            ("claude", "claude-sonnet-4-6", None),
+            ("cursor", None, "high"),
+            ("agy", "gemini-4-carbon-low", "low"),
+        )
+        created = []
+        for worker, model, effort in cases:
+            args = ["task-create", run, "--worker", worker, "--goal", f"Task {worker}",
+                    "--scope", "src/", "--evidence", "Show tests"]
+            if model is not None:
+                args += ["--model", model]
+            if effort is not None:
+                args += ["--effort", effort]
+            row = self.invoke(*args)
+            self.assertEqual((row["worker"], row["model"], row["effort"]), (worker, model, effort))
+            created.append(row)
+        status = self.invoke("status", run)
+        self.assertEqual([(t["worker"], t["model"], t["effort"]) for t in status["tasks"]], list(cases))
+        for row, (_, model, effort) in zip(created, cases):
+            reserved = self.invoke("reserve", run, "--task", row["id"])
+            self.assertEqual((reserved["task"]["model"], reserved["task"]["effort"]), (model, effort))
+            begun = self.invoke("begin", reserved["id"])
+            self.assertEqual((begun["task"]["model"], begun["task"]["effort"]), (model, effort))
 
     def test_answered_waiting_dispatch_is_in_progress_on_every_board(self):
         run = self.run_create()

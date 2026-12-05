@@ -29,6 +29,7 @@ V4_REVISION = "c94b299"
 V5_REVISION = "a0c2f88"
 V6_REVISION = "1d7ac51"
 V7_REVISION = "b7e21cd"
+V8_REVISION = "9f1f2fc"
 
 
 class Sandbox:
@@ -532,7 +533,7 @@ def remote_update(fixture, **changes):
 def board(box, run):
     done = box.task(run, "Already delivered")
     task = box.task(run, "Fix a failed PR")
-    queued = box.task(run, "Ready task")
+    queued = box.task(run, "Ready task", "--model", "gpt-5-codex", "--effort", "high")
     gated = box.task(run, "Needs a decision", "--gate", "release")
     blocked = box.task(run, "Waits for release", "--after-merge", task)
     first = box.reserve(run, done)["id"]
@@ -572,6 +573,7 @@ def board(box, run):
     }
     sections = [(group["title"], group["count"]) for group in current["groups"] if group["tasks"]]
     headings = [line for line in plain.splitlines() if line and not line.startswith(" ")]
+    queued_card = next(item for group in current["groups"] for item in group["tasks"] if item["task_id"] == queued)
     return {
         "review_then_merge_then_fix": board_tasks(review, "review") == [task]
         and board_tasks(merging, "merging") == [task]
@@ -581,7 +583,10 @@ def board(box, run):
             "merging": [], "blocked": [blocked], "done": [done],
         },
         "text_matches_json": headings == [f"{title} ({count})" for title, count in sections]
-        and all(f"  #{task_id} codex " in plain for task_id in (task, queued, gated, blocked, done))
+        and all(f"  #{task_id} codex " in plain for task_id in (task, gated, blocked, done))
+        and f"  #{queued} codex (gpt-5-codex · high) " in plain
+        and queued_card.get("model") == "gpt-5-codex" and queued_card.get("effort") == "high"
+        and f'<div class="task-meta"><strong>#{queued}</strong> codex (gpt-5-codex · high)</div>' in fixing
         and "대기열" in plain and f"← #{task}" in plain,
         "fix_turn_occupies_slot": resumed["session"] == f"fixture:{dispatch}"
         and before["pull_requests"][0]["fix_rounds"] == 0
@@ -900,13 +905,71 @@ def migrate_v8(box, run):
         integrity = db.execute("PRAGMA integrity_check").fetchall()
         foreign_keys = db.execute("PRAGMA foreign_key_check").fetchall()
         usage_rows = db.execute("SELECT count(*) FROM usage_limit_reservations").fetchone()[0]
-    box.save("migration-v7-to-v8.json", {"before": before, "after": current, "upgrade": upgrade,
+    box.save("migration-v7-to-v9.json", {"before": before, "after": current, "upgrade": upgrade,
                                         "repeat_init": repeated, "integrity": integrity, "foreign_keys": foreign_keys})
+    expected_after = {**before, "tasks": [{**row, "model": None, "effort": None} for row in before["tasks"]]}
     return {
-        "one_init_upgrades_v7_to_v8": old["schema_version"] == 7 and upgrade["schema_version"] == 8
-        and "version 7" in denied.stderr and "version 8" in rejected.stderr,
-        "reservation_and_due_state_preserved": before == current and len(current["due_resumes"]) == 1
+        "one_init_upgrades_v7_to_v9": old["schema_version"] == 7 and upgrade["schema_version"] == 9
+        and "version 7" in denied.stderr and "version 9" in rejected.stderr,
+        "reservation_and_due_state_preserved": expected_after == current and len(current["due_resumes"]) == 1
         and current["due_resumes"][0]["dispatch_id"] == dispatch and usage_rows == 0,
+        "repeat_init_and_integrity": upgrade == repeated and integrity == [("ok",)] and foreign_keys == [],
+    }
+
+
+def migrate_v9(box, run):
+    legacy_dir = box.root / "v8"
+    legacy_dir.mkdir()
+    for name in ("team_up.py", "team_up_board.py", "team_up_codex.py", "team_up_db.py", "team_up_host.py",
+                 "team_up_limits.py", "team_up_pr.py", "team_up_resume.py"):
+        path = SCRIPT.with_name(name).relative_to(SOURCE)
+        (legacy_dir / name).write_text(box.git("show", f"{V8_REVISION}:{path}"))
+    legacy = legacy_dir / SCRIPT.name
+    old_db = legacy_dir / "legacy.db"
+
+    def cli(script, *args, **options):
+        return box.command(PYTHON, script, "--db", old_db, *args, **options)
+
+    old = json.loads(cli(legacy, "init").stdout)
+    run_id = json.loads(cli(legacy, "run-create", "--goal", "v8 예약 보존", "--slots", 2, "--auto-continue").stdout)["id"]
+    task = json.loads(cli(legacy, "task-create", run_id, "--worker", "codex", "--goal", "이관할 예약",
+                          "--scope", "read-only", "--evidence", "검증 결과").stdout)["id"]
+    dispatch = json.loads(cli(legacy, "reserve", run_id, "--task", task, "--worktree", box.worker,
+                              "--branch", "worker").stdout)["id"]
+    cli(legacy, "begin", dispatch)
+    cli(legacy, "started", dispatch, "--turn", 1, "--runtime", "합성 실행", "--session", "합성 세션")
+    cli(legacy, "exited", dispatch, "--turn", 1, "--code", 0)
+    now = int(time.time())
+    head = box.git("rev-parse", "HEAD", cwd=box.worker).strip()
+    with closing(sqlite3.connect(old_db)) as db, db:
+        db.execute("UPDATE dispatches SET phase = 'resume-pending' WHERE id = ?", (dispatch,))
+        db.execute("""INSERT INTO resume_attempts (dispatch_id, from_turn, next_turn, trigger, mode, resume_after,
+                   deadline, state, session, worktree, branch, confirmed_head)
+                   VALUES (?, 1, 2, 'normal-incomplete', 'auto', ?, ?, 'pending', '합성 세션', ?, 'worker', ?)""",
+                   (dispatch, now, now + 3600, str(box.worker), head))
+    before = json.loads(cli(legacy, "status", run_id).stdout)
+    denied = cli(SCRIPT, "status", run_id, allowed=(1,))
+    upgrade = json.loads(cli(SCRIPT, "init").stdout)
+    current = json.loads(cli(SCRIPT, "status", run_id).stdout)
+    repeated = json.loads(cli(SCRIPT, "init").stdout)
+    rejected = cli(legacy, "status", run_id, allowed=(1,))
+    created = json.loads(cli(SCRIPT, "task-create", run_id, "--worker", "agy", "--goal", "모델 지정 작업",
+                             "--scope", "read-only", "--evidence", "검증 결과",
+                             "--model", "gemini-4-carbon-low", "--effort", "low").stdout)
+    with closing(sqlite3.connect(old_db)) as db:
+        integrity = db.execute("PRAGMA integrity_check").fetchall()
+        foreign_keys = db.execute("PRAGMA foreign_key_check").fetchall()
+    box.save("migration-v8-to-v9.json", {"before": before, "after": current, "upgrade": upgrade,
+                                         "repeat_init": repeated, "created": created,
+                                         "integrity": integrity, "foreign_keys": foreign_keys})
+    expected_after = {**before, "tasks": [{**row, "model": None, "effort": None} for row in before["tasks"]]}
+    return {
+        "one_init_upgrades_v8_to_v9": old["schema_version"] == 8 and upgrade["schema_version"] == 9
+        and "v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다." in denied.stderr
+        and "version 9" in rejected.stderr,
+        "tasks_and_due_resumes_preserved": expected_after == current and len(current["due_resumes"]) == 1
+        and current["due_resumes"][0]["dispatch_id"] == dispatch,
+        "new_task_accepts_model_and_effort": created["model"] == "gemini-4-carbon-low" and created["effort"] == "low",
         "repeat_init_and_integrity": upgrade == repeated and integrity == [("ok",)] and foreign_keys == [],
     }
 
@@ -1011,7 +1074,7 @@ def migrate_legacy_db(box, version, revision):
     after = json.loads(migrated("status", old_run).stdout)
     if version == 6:
         rejected = box.command(PYTHON, legacy_script, "--db", legacy_db, "status", old_run, allowed=(1,))
-        extra["old_binary_rejects_upgraded_db"] = "schema version 8" in rejected.stderr
+        extra["old_binary_rejects_upgraded_db"] = "schema version 9" in rejected.stderr
         extra["retry_and_pr_links_preserved"] = (after["dispatches"][-1]["retry_of"] == original
                                                  and after["pull_requests"][0]["dispatch_id"] == pr_dispatch)
     note = json.loads(migrated("note", old_run, "A new note on the preserved Run").stdout)
@@ -1041,8 +1104,8 @@ def migrate_legacy_db(box, version, revision):
     )
     return {
         "init_required": legacy_init["schema_version"] == version and denied.returncode == 1
-        and "기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다" in denied.stderr,
-        "in_place_upgrade_is_idempotent": init["schema_version"] == 8 and init["db"] == legacy_init["db"]
+        and "기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다" in denied.stderr,
+        "in_place_upgrade_is_idempotent": init["schema_version"] == 9 and init["db"] == legacy_init["db"]
         and init == repeated and before_repeat == after_repeat and integrity == [("ok",)] and foreign_keys == [],
         "history_and_defaults_preserved": preserved
         and {key: after["run"][key] for key in before["run"]} == before["run"]
@@ -1199,6 +1262,7 @@ JOURNEYS = {
     "migration-v6": (migrate_v6, 1),
     "migration-v7": (migrate_v7, 1),
     "migration-v8": (migrate_v8, 1),
+    "migration-v9": (migrate_v9, 1),
     "resume-same": (resume_same, 1),
     "auto-continue": (auto_continue, 1),
     "usage-limits": (usage_limits, 1),

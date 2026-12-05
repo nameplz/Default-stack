@@ -22,8 +22,9 @@ Use one entry per user-facing journey. Follow the baseline in [verify](../SKILL.
 | 14 | [Codex 동일 세션 수동 재개](resume-same.md) | `resume-same` |
 | 15 | [Run 동의에 따른 자동 재개](auto-continue.md) | `auto-continue` |
 | 16 | [확인된 워커 사용 한도](usage-limits.md) | `usage-limits` |
-| 17 | [v7 DB를 v8로 이관](migration-v8.md) | `migration-v8` |
+| 17 | [v7 DB를 현재 스키마로 이관](migration-v8.md) | `migration-v8` |
 | 18 | [Grok Build worker on the host](grok-live.md) | `grok-live` |
+| 19 | [v8 DB를 v9로 이관](migration-v9.md) | `migration-v9` |
 
 ## Driving conventions
 

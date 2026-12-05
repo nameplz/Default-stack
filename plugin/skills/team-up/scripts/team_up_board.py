@@ -296,10 +296,15 @@ def board(db, args, *, include_slots=False):
             details["stalled"] = (last_update is not None
                                   and (now - datetime.fromisoformat(last_update)).total_seconds() > STALL_SECONDS)
             details["diff_stats"] = worktree_diff_stats(latest["worktree"])
-        groups[group].append({
+        entry = {
             "task_id": task["id"], "worker": task["worker"], "goal": short_goal(task["goal"]),
             "dispatch_id": latest["id"] if latest else None, "fact": fact, **details,
-        })
+        }
+        if task["model"] is not None:
+            entry["model"] = task["model"]
+        if task["effort"] is not None:
+            entry["effort"] = task["effort"]
+        groups[group].append(entry)
     result = {"run_id": args.run, "groups": [
         {"key": key, "title": title, "count": len(groups[key]), "tasks": groups[key]}
         for key, title in BOARD_GROUPS
@@ -309,6 +314,13 @@ def board(db, args, *, include_slots=False):
     if args.json:
         result["claude_slots"] = run["claude_slots"]
     return result
+
+
+def worker_label(task):
+    parts = [value for value in (task.get("model"), task.get("effort")) if value]
+    if not parts:
+        return task["worker"]
+    return f"{task['worker']} ({' · '.join(parts)})"
 
 
 def render_board(result):
@@ -335,7 +347,7 @@ def render_board(result):
                 facts.append(f"{diff['files']}개 파일 +{diff['added']} -{diff['deleted']}")
             if task.get("last_update_at"):
                 facts.append(task["last_update_at"])
-            lines.append(f"  #{task['task_id']} {task['worker']} {task['goal']}  " + " · ".join(facts))
+            lines.append(f"  #{task['task_id']} {worker_label(task)} {task['goal']}  " + " · ".join(facts))
     return "\n".join(lines)
 
 
@@ -393,7 +405,7 @@ def render_board_card(task, running):
         fact += f' · <time datetime="{due.isoformat()}">{label}</time>'
     markup = [
         '<article class="stalled">' if stalled else '<article>',
-        f'<div class="task-meta"><strong>#{task["task_id"]}</strong> {escape(task["worker"])}</div>',
+        f'<div class="task-meta"><strong>#{task["task_id"]}</strong> {escape(worker_label(task))}</div>',
         f'<p class="goal">{escape(task["goal"])}</p>',
         f'<p class="fact">{fact}</p>',
     ]

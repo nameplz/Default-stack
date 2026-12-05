@@ -9,7 +9,7 @@ from team_up_db import (
     ACCOUNT_BUSY, StateError, check_worktree, check_worktree_claim, decode, dispatch_event, dispatch_row, git,
     occupied_slots, run_row, task_row, timestamp, usage_account_busy,
 )
-from team_up_host import check_worker_session, normal_exit, worker_context
+from team_up_host import check_worker_session, normal_exit, task_options, worker_context
 from team_up_limits import (
     LIMIT_ADAPTERS, WINDOW_SECONDS, UsageIdentity, UsageTurn, automatic_signal, checked_snapshot, latest_reset,
 )
@@ -78,7 +78,8 @@ def validate_source(db, dispatch, db_path, head, mode="manual", trigger="normal-
         raise StateError("the dispatch has completion evidence or a cancellation")
     if dispatch["unresumable"] or not dispatch["session"]:
         raise StateError("the dispatch has no resumable session")
-    worker = task_row(db, dispatch["task_id"])["worker"]
+    task = task_row(db, dispatch["task_id"])
+    worker = task["worker"]
     if mode == "manual" and worker != "codex":
         raise StateError("manual same-session resume requires a Codex CLI worker")
     report = exit_report(db, dispatch["id"], dispatch["turn"])
@@ -105,7 +106,7 @@ def validate_source(db, dispatch, db_path, head, mode="manual", trigger="normal-
     host = read_json(Path(report["evidence_dir"]), "host.json")
     if host is None:
         raise StateError("the previous host journal is missing")
-    _, home, context_tag = worker_context(worker, dispatch, host.get("options", {}))
+    _, home, context_tag = worker_context(worker, dispatch, task_options(task, host.get("options")))
     if report["context_tag"] != context_tag:
         raise StateError("the worker CLI, credentials, or execution settings changed")
     check_worker_session(worker, home, dispatch["session"], host_cwd(dispatch, db_path.parent))

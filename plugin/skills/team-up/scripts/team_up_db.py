@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DEFAULT_CLAUDE_SLOTS = 2
 RUN_NOTES_LIMIT = 4096
 RUN_NOTES_TRUNCATED = b"\n[Run notes truncated]"
@@ -213,6 +213,10 @@ CREATE TABLE usage_limit_reservations (
 );
 CREATE INDEX usage_limit_account ON usage_limit_reservations(account_key);
 """
+V9_SCHEMA = """
+ALTER TABLE tasks ADD COLUMN model TEXT;
+ALTER TABLE tasks ADD COLUMN effort TEXT;
+"""
 
 
 class StateError(Exception):
@@ -309,7 +313,7 @@ def initialize(db, repo_common_dir):
                     if statement.strip():
                         db.execute(statement)
                 db.execute("INSERT INTO repository(id, common_dir) VALUES (1, ?)", (str(repo_common_dir),))
-            elif version not in (3, 4, 5, 6, 7, SCHEMA_VERSION):
+            elif version not in (3, 4, 5, 6, 7, 8, SCHEMA_VERSION):
                 raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
                                  "keep the existing DB and run init with a new --db path")
             elif repository_common_dir(db) != str(repo_common_dir):
@@ -330,7 +334,12 @@ def initialize(db, repo_common_dir):
                 db.execute(f"ALTER TABLE runs ADD COLUMN {CLAUDE_SLOTS_COLUMN}")
             if 0 < version < 7:
                 rebuild_dispatches(db)
-            schemas = V7_SCHEMA + V8_SCHEMA if version < 7 else V8_SCHEMA
+            schemas = ""
+            if version < 7:
+                schemas += V7_SCHEMA
+            if version < 8:
+                schemas += V8_SCHEMA
+            schemas += V9_SCHEMA
             for statement in schemas.split(";"):
                 if statement.strip():
                     db.execute(statement)
@@ -363,9 +372,9 @@ def connect(path, repo_common_dir=None):
                     raise StateError("could not enable SQLite WAL mode")
         else:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version in (3, 4, 5, 6, 7):
+            if version in (3, 4, 5, 6, 7, 8):
                 raise StateError(f"database schema version {version} at {path}; "
-                                 "v3~v7 DB는 기존 절대 경로에 `init`을 한 번 실행해 v8로 이관한다.")
+                                 "v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다.")
             if version != SCHEMA_VERSION:
                 raise StateError(f"database schema version {version} does not match {SCHEMA_VERSION}; "
                                  "keep the existing DB and run init with a new --db path")

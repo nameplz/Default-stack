@@ -333,6 +333,33 @@ sys.exit(main())
         self.reserve_resume(code=1)
         self.assertEqual(len(self.calls()), 1)
 
+    def test_manual_resume_preserves_model_and_effort_and_refuses_change(self):
+        task = self.cli("task-create", self.run_id, "--worker", "codex", "--goal", "모델 지정",
+                        "--scope", "read-only", "--evidence", "합성 근거",
+                        "--model", "gpt-5-codex", "--effort", "high")["id"]
+        self.cli("stop", self.dispatch)
+        self.cli("exited", self.dispatch, "--turn", 1, "--code", 0, "--stopped")
+        self.dispatch = self.cli("reserve", self.run_id, "--task", task,
+                                 "--worktree", self.tree, "--branch", "worker")["id"]
+        self.cli("begin", self.dispatch)
+        self.finish_first()
+        self.assertEqual(self.reserve_resume()["phase"], "resume-pending")
+        token = self.claim()["token"]
+        self.host(2, "--token", token)
+        self.reconcile(2, token)
+        first, second = self.calls()
+        for call in (first, second):
+            self.assertIn("--model", call["args"])
+            self.assertEqual(call["args"][call["args"].index("--model") + 1], "gpt-5-codex")
+            self.assertIn('model_reasoning_effort="high"', call["args"])
+        self.assertLess(second["args"].index("--model"), second["args"].index("resume"))
+        self.assertLess(second["args"].index('model_reasoning_effort="high"'), second["args"].index("resume"))
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE tasks SET model = 'o4-mini' WHERE id = ?", (task,))
+        error = self.cli("resume-same", self.dispatch, "--turn", 2, "--confirmed-head", self.head,
+                         "--side-effects-checked", code=1)
+        self.assertIn("changed", error)
+
 
 FAKE_CODEX = '''
 import json
@@ -351,7 +378,7 @@ session = os.environ["FIXTURE_THREAD"]
 resume = "resume" in args
 prompt = sys.stdin.read()
 with (root / "calls.jsonl").open("a") as file:
-    file.write(json.dumps({"pid": os.getpid(), "same_session": resume and session in args,
+    file.write(json.dumps({"pid": os.getpid(), "same_session": resume and session in args, "args": args,
                           "brief_matches": all(text in prompt for text in
                                ("Turn: 2", "합성 목표", "합성 노트", "합성 지시", "git status --short",
                                 os.environ["TEAM_UP_DB"]))}) + "\\n")

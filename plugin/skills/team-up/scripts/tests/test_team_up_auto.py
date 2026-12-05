@@ -29,10 +29,10 @@ resume = session in args
 stdin = sys.stdin.read()
 prompt = args[args.index("-p") + 1] if worker == "agy" else stdin
 root = Path(os.environ["HOME"])
-entry = {"worker": worker, "pid": os.getpid(), "same_session": resume,
+entry = {"worker": worker, "pid": os.getpid(), "same_session": resume, "args": args,
          "new_brief": all(term in prompt for term in ("Turn: 2", "합성 노트", "합성 지시", "합성 검증"))}
 if worker in ("agy", "grok"):
-    entry.update(args=args, stdin=stdin, worktree=os.getcwd())
+    entry.update(stdin=stdin, worktree=os.getcwd())
 with (root / "calls.jsonl").open("a") as file:
     print(json.dumps(entry), file=file)
 mode = os.environ.get("FIXTURE_MODE", "normal")
@@ -142,7 +142,7 @@ sys.exit(1 if mode in ("failure", "nonzero", "empty", "hold-fail") else 0)
 
 
 class AutoHostFixture:
-    def start(self, worker="codex", *, auto=True, slots=1):
+    def start(self, worker="codex", *, auto=True, slots=1, model=None, effort=None):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -176,18 +176,23 @@ class AutoHostFixture:
         opts = ("--auto-continue",) if auto else ()
         run = self.cli("run-create", "--goal", "합성 실행", "--slots", slots, "--claude-slots", 1, *opts)
         self.assertEqual(run["auto_continue"], auto)
-        self.dispatch = self.add_worker(worker, "worker")
+        self.dispatch = self.add_worker(worker, "worker", model=model, effort=effort)
         self.cli("note", 1, "합성 노트")
         self.cli("instruct", self.dispatch, "합성 지시")
 
     def git(self, *args, cwd=None):
         return subprocess.check_output(["git", *map(str, args)], cwd=cwd or self.repo, env=self.env, text=True)
 
-    def add_worker(self, worker, branch, run=1):
+    def add_worker(self, worker, branch, run=1, *, model=None, effort=None):
         tree = self.root / branch
         self.git("worktree", "add", "-qb", branch, tree)
+        extra = []
+        if model is not None:
+            extra += ["--model", model]
+        if effort is not None:
+            extra += ["--effort", effort]
         task = self.cli("task-create", run, "--worker", worker, "--goal", "합성 목표",
-                        "--scope", "read-only", "--evidence", "합성 검증")["id"]
+                        "--scope", "read-only", "--evidence", "합성 검증", *extra)["id"]
         dispatch = self.cli("reserve", run, "--task", task, "--worktree", tree, "--branch", branch)["id"]
         self.cli("begin", dispatch)
         return dispatch
@@ -911,3 +916,117 @@ sys.exit(team_up.main())
                 self.assertEqual(status["worker_exits"][0]["terminal"], terminal)
                 self.assertEqual(status["resume_attempts"], [])
                 self.assertEqual(status["due_resumes"], [])
+
+    def test_worker_command_argv_for_all_workers_with_and_without_model_effort(self):
+        scripts = str(SCRIPT.parent)
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        from team_up_host import worker_command
+
+        worktree = Path("/tmp/fixture-worktree")
+        state_dir = Path("/tmp/fixture-state")
+        git_dir = Path("/tmp/fixture-git")
+        dispatch = {"worktree": str(worktree), "review_main": 0}
+        review_dispatch = {"worktree": str(worktree), "review_main": 1}
+
+        for worker, effort_flags in (
+            ("claude", ["--effort", "high"]),
+            ("codex", ["-c", 'model_reasoning_effort="high"']),
+            ("cursor", ["--reasoning-effort", "high"]),
+            ("agy", ["--effort", "high"]),
+        ):
+            with self.subTest(worker=worker):
+                plain = worker_command(worker, Path(f"/bin/{worker}"), dispatch, state_dir, git_dir, None, {})
+                self.assertNotIn("--model", plain)
+                self.assertNotIn("--effort", plain)
+                self.assertNotIn("--reasoning-effort", plain)
+                self.assertFalse(any("model_reasoning_effort" in item for item in plain))
+
+                for session in (None, THREAD):
+                    argv = worker_command(worker, Path(f"/bin/{worker}"), dispatch, state_dir, git_dir, session,
+                                          {"model": "m-1", "effort": "high"})
+                    model_idx = argv.index("--model")
+                    self.assertEqual(argv[model_idx + 1], "m-1")
+                    effort_idx = argv.index(effort_flags[0])
+                    if worker == "codex":
+                        self.assertIn("--ignore-user-config", argv)
+                        self.assertIn('model_reasoning_effort="high"', argv)
+                        if session is not None:
+                            self.assertLess(model_idx, argv.index("resume"))
+                            self.assertLess(argv.index('model_reasoning_effort="high"'), argv.index("resume"))
+                    else:
+                        self.assertEqual(argv[effort_idx:effort_idx + 2], effort_flags)
+                    if worker == "cursor":
+                        self.assertLess(model_idx, argv.index("-p"))
+                        self.assertLess(effort_idx, argv.index("-p"))
+
+        review_argv = worker_command("codex", Path("/bin/codex"), review_dispatch, state_dir, git_dir, THREAD,
+                                     {"model": "o3", "effort": "medium"})
+        self.assertIn("--ignore-user-config", review_argv)
+        self.assertIn("--model", review_argv)
+        self.assertEqual(review_argv[review_argv.index("--model") + 1], "o3")
+        self.assertIn('model_reasoning_effort="medium"', review_argv)
+        self.assertLess(review_argv.index("--model"), review_argv.index("resume"))
+        self.assertLess(review_argv.index('model_reasoning_effort="medium"'), review_argv.index("resume"))
+
+    def test_worker_context_changes_with_model_and_effort_for_all_workers(self):
+        scripts = str(SCRIPT.parent)
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        from team_up_codex import host_context
+        from team_up_host import worker_context
+
+        self.start("codex")
+        saved_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            dispatch = {"worktree": str(self.root / "worker")}
+            self.assertEqual(host_context()[2], host_context({})[2])
+            for worker in ("claude", "codex", "cursor", "agy"):
+                with self.subTest(worker=worker):
+                    base = worker_context(worker, dispatch, {})[2]
+                    with_model = worker_context(worker, dispatch, {"model": "m-1"})[2]
+                    with_effort = worker_context(worker, dispatch, {"effort": "low"})[2]
+                    with_both = worker_context(worker, dispatch, {"model": "m-1", "effort": "low"})[2]
+                    with_other = worker_context(worker, dispatch, {"model": "m-1", "effort": "high"})[2]
+                    self.assertEqual(len({base, with_model, with_effort, with_both, with_other}), 5)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+    def test_auto_continue_preserves_model_and_effort_and_refuses_changed_task(self):
+        expected = {
+            "claude": (["--model", "claude-sonnet-4-6"], ["--effort", "high"]),
+            "codex": (["--model", "gpt-5-codex"], ["-c", 'model_reasoning_effort="high"']),
+            "cursor": (["--model", "grok-4"], ["--reasoning-effort", "high"]),
+            "agy": (["--model", "gemini-4-carbon-low"], ["--effort", "high"]),
+        }
+        for worker, (model_pair, effort_pair) in expected.items():
+            with self.subTest(worker=worker, case="preserved"):
+                self.start(worker, model=model_pair[1], effort="high")
+                self.first()
+                self.assertEqual(self.reconcile()["phase"], "resume-pending")
+                token = self.claim()["token"]
+                self.host(2, "--token", token)
+                self.reconcile(2)
+                calls = self.calls()
+                self.assertEqual(len(calls), 2)
+                for call in calls:
+                    args = call["args"]
+                    self.assertIn(model_pair[0], args)
+                    self.assertEqual(args[args.index(model_pair[0]) + 1], model_pair[1])
+                    if worker == "codex":
+                        self.assertIn(effort_pair[1], args)
+                    else:
+                        idx = args.index(effort_pair[0])
+                        self.assertEqual(args[idx:idx + 2], effort_pair)
+
+            with self.subTest(worker=worker, case="refused-on-change"):
+                self.start(worker, model=model_pair[1], effort="high")
+                self.first()
+                self.assertEqual(self.reconcile()["phase"], "resume-pending")
+                with sqlite3.connect(self.db) as db:
+                    db.execute("UPDATE tasks SET effort = 'low' WHERE id = 1")
+                self.claim(code=1)
+                attempt = self.cli("status", 1)["resume_attempts"][0]
+                self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))

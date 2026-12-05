@@ -67,7 +67,7 @@ def read_json(path, name):
         raise StateError(f"invalid Codex host evidence: {name}") from exc
 
 
-def host_context():
+def host_context(options=None):
     binary = shutil.which("codex")
     if binary is None:
         raise StateError("Codex CLI is not on the host PATH")
@@ -83,6 +83,8 @@ def host_context():
         digest.update(f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_ctime_ns}".encode())
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"):
         digest.update(os.fsencode(os.environ.get(key, "") + "\0"))
+    if options:
+        digest.update(json.dumps(options, sort_keys=True).encode())
     return binary, home, digest.hexdigest()
 
 
@@ -106,8 +108,13 @@ def host_cwd(dispatch, state_dir):
     return state_dir if dispatch["review_main"] else Path(dispatch["worktree"])
 
 
-def codex_command(binary, dispatch, state_dir, git_dir, session):
+def codex_command(binary, dispatch, state_dir, git_dir, session, options=None):
+    options = options or {}
     command = [str(binary), "exec", "--ignore-user-config", "-c", 'cli_auth_credentials_store="file"']
+    if options.get("model"):
+        command += ["--model", options["model"]]
+    if options.get("effort"):
+        command += ["-c", f'model_reasoning_effort={json.dumps(options["effort"])}']
     if dispatch["review_main"]:
         checkout = Path(dispatch["worktree"])
         if any(state_dir.is_relative_to(path) or path.is_relative_to(state_dir) for path in (checkout, git_dir)):

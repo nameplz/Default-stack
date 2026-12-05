@@ -69,7 +69,7 @@ try:
         resume_brief, run_worker, save_json, turn_directory,
     )
     from team_up_host import (
-        ADAPTERS, check_worker_session, host_terminal, normal_exit, worker_command, worker_context,
+        ADAPTERS, check_worker_session, host_terminal, normal_exit, task_options, worker_command, worker_context,
     )
     from team_up_limits import classify_usage_exit, identify_usage
     from team_up_resume import (
@@ -123,8 +123,8 @@ def create_task(db, args):
         if task_row(db, prerequisite)["run_id"] != args.run:
             raise StateError(f"prerequisite {prerequisite} belongs to another run")
     task_id = db.execute(
-        "INSERT INTO tasks(run_id, worker, goal, scope, evidence_requirement) VALUES (?, ?, ?, ?, ?)",
-        (args.run, args.worker, args.goal, args.scope, args.evidence),
+        "INSERT INTO tasks(run_id, worker, goal, scope, evidence_requirement, model, effort) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (args.run, args.worker, args.goal, args.scope, args.evidence, args.model, args.effort),
     ).lastrowid
     db.executemany("INSERT INTO dependencies VALUES (?, ?, ?)",
                    ((task_id, prerequisite, condition) for prerequisite, condition in dependencies.items()))
@@ -377,7 +377,8 @@ def resume_same(db, args):
     raise invalid
 
 
-def authorize_resume(db, args, path, dispatch, worker):
+def authorize_resume(db, args, path, dispatch, task):
+    worker = task["worker"]
     attempt = attempt_for_turn(db, args.dispatch, args.turn)
     check_token(attempt, args.token)
     if attempt is None or attempt["state"] != "claimed" or dispatch["phase"] != "resume-starting":
@@ -385,7 +386,7 @@ def authorize_resume(db, args, path, dispatch, worker):
     validate_reservation(db, dispatch, attempt, args.db_path)
     previous = Path(exit_report(db, args.dispatch, attempt["from_turn"])["evidence_dir"])
     host = read_json(previous, "host.json")
-    checks, options = host["checks"], host.get("options", {})
+    checks, options = host["checks"], task_options(task, host.get("options"))
     binary, _, context_tag = worker_context(worker, dispatch, options)
     if context_tag != host["context_tag"]:
         raise InvalidResume("the host execution context changed before authorization")
@@ -415,7 +416,8 @@ def worker_turn(db, args):
         invalid = None
         with transaction(db):
             dispatch = dispatch_row(db, args.dispatch)
-            worker = task_row(db, dispatch["task_id"])["worker"]
+            task = task_row(db, dispatch["task_id"])
+            worker = task["worker"]
             auto_continue = run_row(db, dispatch["run_id"])["auto_continue"]
             if worker not in ADAPTERS or (args.command == "codex-turn" and worker != "codex"):
                 raise StateError("use the CLI launcher for the assigned worker")
@@ -430,7 +432,7 @@ def worker_turn(db, args):
                     raise StateError("resumed turns use the authorized brief and verification commands")
                 try:
                     command, prompt, checks, context_tag, options, identity = authorize_resume(
-                        db, args, path, dispatch, worker
+                        db, args, path, dispatch, task
                     )
                 except InvalidResume as exc:
                     fail_unstarted_resume(db, dispatch, exc.reason)
@@ -449,6 +451,7 @@ def worker_turn(db, args):
                 if not args.brief_file:
                     raise StateError("launch without a resume token requires --brief-file")
                 check_placement(db, dispatch)
+                options = task_options(task, options)
                 binary, home, context_tag = worker_context(worker, dispatch, options)
                 if session is not None:
                     if worker == "cursor":
@@ -808,7 +811,8 @@ def question_session_valid(db, dispatch, db_path, report, worker):
             host = read_json(Path(report["evidence_dir"]), "host.json")
             if host is None:
                 return False
-            _, home, context_tag = worker_context(worker, dispatch, host.get("options", {}))
+            task = task_row(db, dispatch["task_id"])
+            _, home, context_tag = worker_context(worker, dispatch, task_options(task, host.get("options")))
             if context_tag != report["context_tag"]:
                 return False
             check_worker_session(worker, home, dispatch["session"], host_cwd(dispatch, db_path.parent))
@@ -1205,6 +1209,8 @@ def parser():
 
     task = command("task-create", create_task, "run")
     task.add_argument("--worker", choices=ACTIVE_WORKERS, required=True)
+    task.add_argument("--model", type=nonempty)
+    task.add_argument("--effort", type=nonempty)
     for option in ("goal", "scope", "evidence"):
         task.add_argument(f"--{option}", type=nonempty, required=True)
     for option in ("after", "after-merge"):
