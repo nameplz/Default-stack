@@ -220,6 +220,32 @@ def drain(stream, target, errors):
         errors.append(exc)
 
 
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def terminate_process_group(worker, stop_time=None, grace=3.0, poll_interval=0.05):
+    worker.poll()
+    if not group_alive(worker.pid):
+        return
+    if stop_time is None:
+        with suppress(ProcessLookupError):
+            os.killpg(worker.pid, signal.SIGTERM)
+        stop_time = time.monotonic()
+    while True:
+        worker.poll()
+        if not group_alive(worker.pid):
+            return
+        if time.monotonic() - stop_time >= grace:
+            with suppress(ProcessLookupError):
+                os.killpg(worker.pid, signal.SIGKILL)
+        time.sleep(poll_interval)
+
+
 def run_worker(path, command, cwd, prompt, db_path, stopped, terminal_reader=read_terminal):
     save_json(path, "launching.json", {"at": timestamp()})
     env = dict(os.environ, TEAM_UP_DB=str(db_path))
@@ -240,11 +266,11 @@ def run_worker(path, command, cwd, prompt, db_path, stopped, terminal_reader=rea
                    for name, stream in streams]
         for reader in readers:
             reader.start()
+        stop_time = None
         try:
             identity = process_identity(worker)
             save_json(path, "runtime.json", identity)
-            stop_time = None
-            while any(reader.is_alive() for reader in readers) or worker.poll() is None:
+            while worker.poll() is None:
                 if stopped():
                     if stop_time is None:
                         with suppress(ProcessLookupError):
@@ -254,14 +280,13 @@ def run_worker(path, command, cwd, prompt, db_path, stopped, terminal_reader=rea
                         with suppress(ProcessLookupError):
                             os.killpg(worker.pid, signal.SIGKILL)
                 time.sleep(0.05)
+            terminate_process_group(worker, stop_time=stop_time)
             for reader in readers:
                 reader.join()
             if errors:
                 raise errors[0]
         except (KeyboardInterrupt, OSError, StateError):
-            if worker.poll() is None:
-                with suppress(ProcessLookupError):
-                    os.killpg(worker.pid, signal.SIGTERM)
+            terminate_process_group(worker, stop_time=stop_time)
             raise
     session, terminal = terminal_reader(path)
     save_json(path, "exit.json", {"created": True, "code": worker.returncode, "streams_eof": True,
