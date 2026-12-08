@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "team_up.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "plugin/skills/team-up/scripts/team_up.py"
 REPO = SCRIPT.parents[4]
 
 
