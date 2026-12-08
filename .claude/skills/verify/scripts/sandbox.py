@@ -1126,7 +1126,7 @@ def migrate_legacy_db(box, version, revision):
 
 
 def resume_same(box, run):
-    tests = SCRIPT.parent / "tests"
+    tests = SOURCE / "tests/team-up"
     box.env["VERIFY_TEAM_UP_RESUME_EVIDENCE"] = str(box.evidence)
     result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_resume.py",
                          allowed=(0, 1))
@@ -1135,7 +1135,7 @@ def resume_same(box, run):
 
 
 def auto_continue(box, run):
-    tests = SCRIPT.parent / "tests"
+    tests = SOURCE / "tests/team-up"
     box.env["VERIFY_TEAM_UP_AUTO_EVIDENCE"] = str(box.evidence)
     result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_auto.py",
                          allowed=(0, 1), timeout=240)
@@ -1152,7 +1152,7 @@ def auto_continue(box, run):
 
 
 def usage_limits(box, run):
-    tests = SCRIPT.parent / "tests"
+    tests = SOURCE / "tests/team-up"
     box.env["VERIFY_TEAM_UP_AUTO_EVIDENCE"] = str(box.evidence)
     result = box.command(PYTHON, "-m", "unittest", "discover", "-s", tests, "-p", "test_team_up_limits.py",
                          allowed=(0, 1), timeout=150)

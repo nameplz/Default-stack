@@ -8,7 +8,7 @@ import sys
 import tokenize
 
 
-TESTS = "plugin/skills/team-up/scripts/tests"
+TESTS = "tests/team-up"
 MANIFESTS = ("plugin/plugin.json", "plugin/.claude-plugin/plugin.json", "plugin/.cursor-plugin/plugin.json")
 BASE_REFS = ("origin/main", "main")
 DIRECTIVE = re.compile(r"#\s*(noqa|type:|pragma|pylint:|fmt:|SPDX-License-Identifier)")
