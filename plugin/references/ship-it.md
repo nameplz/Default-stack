@@ -12,7 +12,7 @@ Deliver the current change as a pull request. Use hold mode if the Task's policy
 1. If you are on the default branch, create a branch for this change. Keep one change per pull request.
 2. Commit following the repository's conventions.
 3. Push the branch. Never push to the default branch.
-4. Open the pull request with `gh pr create`. The body says what changed and why, the `verify` result, and, when behavior changed, evidence from the verification skill (transcripts, screenshots). For a team-up Task, record delivery and register the PR using [team-up's PR procedure](team-up.md#follow-up-on-pull-requests).
+4. Open the pull request with `gh pr create`. The body says what changed and why, the `verify` result, and, when behavior changed, evidence from the verification skill (transcripts, screenshots). For a team-up Task, record delivery and register the PR using [team-up's PR procedure](team-up/pull-requests.md#follow-up-on-pull-requests).
 5. In hold mode, skip this step. For a team-up Task, use `pr-arm` only after the user approves the `auto` policy. For other PRs, turn on auto-merge with `gh pr merge --auto --squash` or the merge method the repository allows.
 6. For a team-up Task, watch with `wait --sync-prs` and use the same Dispatch for fixes. For other PRs, watch with `gh pr checks <pr> --watch`.
    - If a check fails, read the log with `gh run view <run> --log-failed`. Fix the root cause and run `verify`. Disable auto-merge before pushing a fix to an armed PR. Check the new PR paths against the merge policy before requesting auto-merge again. pstack `fix-ci` covers check failures where it exists.

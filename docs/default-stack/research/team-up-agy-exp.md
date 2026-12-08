@@ -1,6 +1,6 @@
 # agy as a team-up worker — experiment log
 
-Historical record of the 2026-11-24 experiments. team-up supports agy workers again following the 2026-12-01 terms change. Use the [coordinator guide](../../../plugin/references/team-up.md#agy-worker) for the current launcher. See the [decision record](../decisions.md).
+Historical record of the 2026-11-24 experiments. team-up supports agy workers again following the 2026-12-01 terms change. Use the [coordinator guide](../../../plugin/references/team-up/agy.md#agy-worker) for the current launcher. See the [decision record](../decisions.md).
 
 agy 1.5.16 (`agy --version`, exit 0), macOS, 2026-11-24.
 
