@@ -18,7 +18,7 @@ default-stack/                      # 저장소 루트 = 마켓플레이스 루�
 │   │   └── <skill>/                # coffee-chat, apply-stack, ship-it, formal, explore, team-up
 │   │       ├── SKILL.md            # disable-model-invocation: true
 │   │       ├── agents/openai.yaml  # policy.allow_implicit_invocation: false
-│   │       └── scripts/            # team-up의 Python 스크립트와 tests/
+│   │       └── scripts/            # team-up의 Python 스크립트
 │   └── references/
 │       ├── docs-convention.md      # 문서 탐색·생성·갱신 규칙 (모든 스킬 공통)
 │       ├── coffee-chat.md          # 각 단계의 실행 절차
@@ -29,6 +29,8 @@ default-stack/                      # 저장소 루트 = 마켓플레이스 루�
 │       ├── team-up.md              # team-up 공통 절차
 │       ├── team-up/                # 호스트·워커별 절차 (해당할 때만 읽음)
 │       └── pstack.md               # pstack 위치 찾기와 읽는 방법 (pstack을 쓰는 스킬 공통)
+├── tests/
+│   └── team-up/                    # team-up 테스트와 fixtures/ (배포 대상 아님)
 ├── docs/default-stack/             # 이 설계 문서 (배포 대상 아님)
 ├── README.md
 └── LICENSE

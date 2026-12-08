@@ -10,7 +10,7 @@ import unittest
 from test_team_up import TeamUpTest
 
 
-SCRIPTS = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parents[2] / "plugin/skills/team-up/scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
