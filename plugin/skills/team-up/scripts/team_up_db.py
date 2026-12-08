@@ -16,6 +16,15 @@ PROGRESS_TEXT_LIMIT = 200
 STALL_SECONDS = 1800
 ACTIVE_WORKERS = ("claude", "codex", "cursor", "agy")
 WAKE_EVENTS = ("question", "done", "pr-checks-failed", "pr-conflict", "usage-limit-action")
+PR_POLICIES = ("auto", "hold", "manual")
+PR_INFO_EVENTS = ("pr-checks-passed", "pr-behind", "pr-merged", "pr-closed", "pr-policy-downgraded")
+AUTO_ACTIONS = ("host-approval-required", "side-effects-unconfirmed")
+ADAPTERS = {
+    "codex": "codex-exec-json-v1",
+    "claude": "claude-stream-json-v1",
+    "cursor": "grok-stream-json-v1",
+    "agy": "agy-stream-json-v1",
+}
 TASKS_SCHEMA = """CREATE TABLE {} (
     id INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES runs(id),

@@ -10,16 +10,10 @@ from urllib.parse import quote
 import uuid
 
 from team_up_codex import check_session, codex_command, host_context, host_cwd, read_terminal
-from team_up_db import StateError, git
+from team_up_db import ADAPTERS, StateError, git
 from team_up_limits import CLAUDE_LIMIT, CODEX_LIMIT, action_required
 
 
-ADAPTERS = {
-    "codex": "codex-exec-json-v1",
-    "claude": "claude-stream-json-v1",
-    "cursor": "grok-stream-json-v1",
-    "agy": "agy-stream-json-v1",
-}
 SUCCESS = {"codex": "turn.completed", "claude": "result.success", "cursor": "result.success",
            "agy": "result.success"}
 STDERR_DENIAL = re.compile(

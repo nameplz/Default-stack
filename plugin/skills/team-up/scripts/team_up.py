@@ -3,9 +3,9 @@
 
 import argparse
 from contextlib import closing
-from dataclasses import asdict
 import json
 import math
+from operator import attrgetter
 import os
 from pathlib import Path
 import re
@@ -19,13 +19,27 @@ scripts_dir = str(Path(__file__).resolve().parent)
 if scripts_dir not in sys.path:
     sys.path.insert(0, scripts_dir)
 
+
+def lazy(module, *names):
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        return attrgetter(*names)(__import__(module))
+    finally:
+        sys.dont_write_bytecode = previous
+
+
 previous_dont_write_bytecode = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
 try:
     from team_up_db import (
         ACTIVE_WORKERS,
+        ADAPTERS,
+        AUTO_ACTIONS,
         DEFAULT_CLAUDE_SLOTS,
         PROGRESS_TEXT_LIMIT,
+        PR_INFO_EVENTS,
+        PR_POLICIES,
         RUN_NOTES_LIMIT,
         RUN_NOTES_TRUNCATED,
         SCHEMA_VERSION,
@@ -51,32 +65,8 @@ try:
         wal_reset_warning,
         worktrees,
     )
-    from team_up_pr import (
-        PR_FIX_LIMIT,
-        PR_INFO_EVENTS,
-        PR_POLICIES,
-        open_pr,
-        pr_arm,
-        pr_command_lock,
-        pr_conflict,
-        pr_open,
-        pr_policy,
-        pr_sync,
-    )
-    from team_up_board import board, board_html, render_board
-    from team_up_codex import (
-        host_cwd, host_lock, private_directory, read_json, require_host_approval,
-        resume_brief, run_worker, save_json, turn_directory,
-    )
-    from team_up_host import (
-        ADAPTERS, check_worker_session, host_terminal, normal_exit, task_options, worker_command, worker_context,
-    )
-    from team_up_limits import classify_usage_exit, identify_usage
-    from team_up_resume import (
-        AUTO_ACTIONS, InvalidResume, ReservationDeferred, active_attempt, attempt_for_turn, cancel_resume,
-        check_placement, check_token, due_resumes, exit_report, expire_resumes, expired_resumes, fail_unstarted_resume,
-        placement_tag, reserve_auto, reserve_or_claim, reserve_usage, resume_status, slots_available,
-        validate_reservation, worker_exit_status,
+    from team_up_status import (
+        due_resumes, expire_resumes, expired_resumes, resume_status, slots_available, worker_exit_status,
     )
 finally:
     sys.dont_write_bytecode = previous_dont_write_bytecode
@@ -325,6 +315,7 @@ def begin(db, args):
             if db.execute("SELECT 1 FROM dispatches WHERE task_id = ? AND attempt > ?",
                           (dispatch["task_id"], dispatch["attempt"])).fetchone():
                 raise StateError("a newer dispatch already exists for this task")
+            PR_FIX_LIMIT, open_pr, pr_conflict = lazy("team_up_pr", "PR_FIX_LIMIT", "open_pr", "pr_conflict")
             pr = open_pr(db, dispatch["task_id"])
             fixing_pr = (pr is not None and pr["dispatch_id"] == dispatch["id"]
                          and (pr["checks"] == "failing" or pr_conflict(pr)))
@@ -364,6 +355,9 @@ def open_turn(db, dispatch):
 
 
 def resume_same(db, args):
+    InvalidResume, ReservationDeferred, fail_unstarted_resume, reserve_or_claim = lazy(
+        "team_up_resume", "InvalidResume", "ReservationDeferred", "fail_unstarted_resume", "reserve_or_claim"
+    )
     invalid = None
     with transaction(db):
         dispatch = current_turn(db, args)
@@ -378,6 +372,15 @@ def resume_same(db, args):
 
 
 def authorize_resume(db, args, path, dispatch, task):
+    InvalidResume, attempt_for_turn, check_token, exit_report, validate_reservation = lazy(
+        "team_up_resume", "InvalidResume", "attempt_for_turn", "check_token", "exit_report", "validate_reservation"
+    )
+    read_json, resume_brief, save_json = lazy("team_up_codex", "read_json", "resume_brief", "save_json")
+    task_options, worker_command, worker_context = lazy(
+        "team_up_host", "task_options", "worker_command", "worker_context"
+    )
+    identify_usage = lazy("team_up_limits", "identify_usage")
+    asdict = lazy("dataclasses", "asdict")
     worker = task["worker"]
     attempt = attempt_for_turn(db, args.dispatch, args.turn)
     check_token(attempt, args.token)
@@ -406,7 +409,27 @@ def authorize_resume(db, args, path, dispatch, task):
     return command, prepared["prompt"], checks, context_tag, options, identity
 
 
+def host_terminal(path, worker, strict):
+    return lazy("team_up_host", "host_terminal")(path, worker, strict)
+
+
+def run_worker(path, command, cwd, prompt, db_path, stopped, terminal_reader):
+    return lazy("team_up_codex", "run_worker")(path, command, cwd, prompt, db_path, stopped, terminal_reader)
+
+
 def worker_turn(db, args):
+    host_cwd, host_lock, private_directory, require_host_approval, save_json, turn_directory = lazy(
+        "team_up_codex", "host_cwd", "host_lock", "private_directory", "require_host_approval", "save_json",
+        "turn_directory"
+    )
+    check_worker_session, task_options, worker_command, worker_context = lazy(
+        "team_up_host", "check_worker_session", "task_options", "worker_command", "worker_context"
+    )
+    (InvalidResume, ReservationDeferred, attempt_for_turn, check_placement, exit_report, fail_unstarted_resume,
+     placement_tag) = lazy("team_up_resume", "InvalidResume", "ReservationDeferred", "attempt_for_turn",
+                           "check_placement", "exit_report", "fail_unstarted_resume", "placement_tag")
+    identify_usage = lazy("team_up_limits", "identify_usage")
+    asdict = lazy("dataclasses", "asdict")
     require_host_approval(args)
     path = turn_directory(args.db_path, args.dispatch, args.turn)
     private_directory(path)
@@ -505,6 +528,7 @@ def reconcile_start(db, dispatch, attempt, identity):
 
 
 def host_exit_report(path, code, worker):
+    read_json = lazy("team_up_codex", "read_json")
     observed = read_json(path, "exit.json")
     host = read_json(path, "host.json")
     if not observed or not host or not observed.get("created") or observed.get("streams_eof") is not True:
@@ -523,6 +547,10 @@ def same_host_exit(saved, report):
 
 
 def worker_reconcile(db, args):
+    host_lock, private_directory, read_json, turn_directory = lazy(
+        "team_up_codex", "host_lock", "private_directory", "read_json", "turn_directory"
+    )
+    attempt_for_turn, check_token = lazy("team_up_resume", "attempt_for_turn", "check_token")
     path = turn_directory(args.db_path, args.dispatch, args.turn)
     if not path.is_dir():
         raise StateError("there is no worker host journal for this turn")
@@ -601,6 +629,8 @@ def register(db, args):
 
 
 def started(db, args):
+    read_json, turn_directory = lazy("team_up_codex", "read_json", "turn_directory")
+    attempt_for_turn, check_token = lazy("team_up_resume", "attempt_for_turn", "check_token")
     worktree, branch = worktree_spec(args)
     if worktree:
         check_worktree(db, worktree, branch, dispatch_row(db, args.dispatch)["review_main"])
@@ -670,6 +700,7 @@ def outcome_after_exit(dispatch):
 
 
 def confirm_stopped_runtime(db, dispatch, attempt, path):
+    host_lock, private_directory, read_json = lazy("team_up_codex", "host_lock", "private_directory", "read_json")
     private_directory(path)
     with host_lock(path) as idle:
         runtime = read_json(path, "runtime.json")
@@ -688,6 +719,12 @@ def confirm_stopped_runtime(db, dispatch, attempt, path):
 
 
 def exited(db, args, *, worker_not_created=False):
+    read_json, turn_directory = lazy("team_up_codex", "read_json", "turn_directory")
+    attempt_for_turn, check_token, exit_report, reserve_auto, reserve_usage = lazy(
+        "team_up_resume", "attempt_for_turn", "check_token", "exit_report", "reserve_auto", "reserve_usage"
+    )
+    normal_exit = lazy("team_up_host", "normal_exit")
+    classify_usage_exit = lazy("team_up_limits", "classify_usage_exit")
     dispatch = dispatch_row(db, args.dispatch)
     worker = task_row(db, dispatch["task_id"])["worker"]
     if args.turn != dispatch["turn"]:
@@ -801,6 +838,11 @@ def exited(db, args, *, worker_not_created=False):
 
 
 def question_session_valid(db, dispatch, db_path, report, worker):
+    host_cwd, read_json = lazy("team_up_codex", "host_cwd", "read_json")
+    check_worker_session, task_options, worker_context = lazy(
+        "team_up_host", "check_worker_session", "task_options", "worker_context"
+    )
+    check_placement = lazy("team_up_resume", "check_placement")
     if not dispatch["session"] or dispatch["unresumable"] or report and report["session"] != dispatch["session"]:
         return False
     try:
@@ -835,7 +877,7 @@ def request_stop(db, args):
         return brief(db, args.dispatch)
     if dispatch["stop_requested"] and (reason is None or dispatch["abandon_reason"]):
         return brief(db, args.dispatch)
-    cancelled_resume = cancel_resume(db, dispatch)
+    cancelled_resume = lazy("team_up_resume", "cancel_resume")(db, dispatch)
     never_begun = dispatch["phase"] == "reserved" or cancelled_resume
     db.execute(
         """UPDATE dispatches SET stop_requested = 1, abandon_reason = ?, phase = ?, outcome = ? WHERE id = ?""",
@@ -995,7 +1037,7 @@ def wait(db, args):
     while True:
         if args.sync_prs is not None and time.monotonic() >= next_sync:
             try:
-                pr_sync(db, args)
+                lazy("team_up_pr", "pr_sync")(db, args)
             except (StateError, OSError) as exc:
                 print(f"team-up: pr-sync: {exc}", file=sys.stderr)
             next_sync = time.monotonic() + args.sync_prs
@@ -1103,6 +1145,7 @@ def flag_dispatch(db, args):
         raise StateError("delivery requires a recorded completion report")
     if dispatch[field]:
         return brief(db, args.dispatch)
+    active_attempt, cancel_resume = lazy("team_up_resume", "active_attempt", "cancel_resume")
     attempt = active_attempt(db, args.dispatch) if field == "taken_over" else None
     if attempt is not None and not cancel_resume(db, dispatch, takeover=True):
         dispatch_event(db, dispatch, "takeover-requested")
@@ -1224,15 +1267,15 @@ def parser():
     merged = command("merged", mark_merged, "task", writes=False)
     merged.add_argument("--base", type=nonempty, required=True)
     merged.add_argument("--commit", type=nonempty, required=True)
-    pull_request = command("pr-open", pr_open, "dispatch", writes=False)
+    pull_request = command("pr-open", ("team_up_pr", "pr_open"), "dispatch", writes=False)
     pull_request.add_argument("--number", type=positive_int, required=True)
     pull_request.add_argument("--url", type=nonempty)
     pull_request.add_argument("--policy", choices=PR_POLICIES, default="hold")
-    policy = command("pr-policy", pr_policy, "task", writes=False)
+    policy = command("pr-policy", ("team_up_pr", "pr_policy"), "task", writes=False)
     policy.add_argument("policy", choices=PR_POLICIES)
     policy.add_argument("--gate", type=nonempty)
-    command("pr-sync", pr_sync, "run", writes=False)
-    command("pr-arm", pr_arm, "task", writes=False)
+    command("pr-sync", ("team_up_pr", "pr_sync"), "run", writes=False)
+    command("pr-arm", ("team_up_pr", "pr_arm"), "task", writes=False)
 
     reservation = command("reserve", reserve, "run")
     reservation.add_argument("--task", type=positive_int)
@@ -1303,7 +1346,7 @@ def parser():
     wait_command.add_argument("--sync-prs", type=positive_int, metavar="SECONDS")
     command("ack", ack, "run").add_argument("event", type=nonnegative_int)
     command("status", status, "run", writes=False)
-    board_command = command("board", board, "run", writes=False)
+    board_command = command("board", ("team_up_board", "board"), "run", writes=False)
     board_format = board_command.add_mutually_exclusive_group()
     board_format.add_argument("--json", action="store_true")
     board_format.add_argument("--html", nargs="?", const=True, type=Path, metavar="PATH")
@@ -1321,6 +1364,8 @@ def main(argv=None):
     watching_board = args.command == "board" and args.watch is not None
     if watching_board and not html_board:
         cli.error("--watch requires --html")
+    if isinstance(args.handler, tuple):
+        args.handler = lazy(*args.handler)
     try:
         repo_common_dir = common_dir() if args.command == "init" else None
         path = database_path(args, repo_common_dir)
@@ -1331,10 +1376,10 @@ def main(argv=None):
                           "sqlite_version": sqlite3.sqlite_version,
                           "journal_mode": db.execute("PRAGMA journal_mode").fetchone()[0]}
             elif args.command in ("pr-open", "pr-policy", "pr-arm"):
-                with pr_command_lock(db):
+                with lazy("team_up_pr", "pr_command_lock")(db):
                     result = args.handler(db, args)
             elif html_board:
-                result = board_html(db, args, path)
+                result = lazy("team_up_board", "board_html")(db, args, path)
             elif args.writes:
                 with transaction(db):
                     result = args.handler(db, args)
@@ -1354,7 +1399,7 @@ def main(argv=None):
         print(f"team-up: warning: Dispatch {args.dispatch} turn {args.turn} "
               "has no runtime handle recorded with started", file=sys.stderr)
     if args.command == "board" and not args.json and not html_board:
-        print(render_board(result))
+        print(lazy("team_up_board", "render_board")(result))
         return 0
     print(json.dumps(result, ensure_ascii=False))
     if args.command == "ask" and result["answer"] is None:
