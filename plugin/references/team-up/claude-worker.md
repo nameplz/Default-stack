@@ -1,12 +1,12 @@
 # Claude worker
 
-- On a user turn in the Claude desktop app's Code tab, prefer the host's `start_session` side session in the prepared worktree. Store its session ID. On a question, confirm that the current turn is idle before recording its exit and keep the session open for the answer. Send the follow-up to that exact session. When the Dispatch finishes, use the host's session state and stop controls to verify shutdown before releasing the slot. For a preserved session, confirm that team-up's execution has ended and leave the idle session open.
-- On a notification or session-message turn in the Claude desktop app's Code tab, use `Agent` with `isolation: worktree` or start a Codex worker for a compatible Task. Use the host-returned Agent ID and worktree. If the host discards a worktree or offers no way to resume the same Agent, report that blocker and confirm shutdown before considering a retry. On these turns a desktop side-session card needs a user action to start.
-- For a Claude CLI worker, set `python` and `script` to the exact unquoted paths in the brief. Build the `--allowedTools` list from the worker's DB command prefix, the Task's `Edit only` paths, and its `Verify` and `Diff` commands. Add one exact `Bash(<command>)` rule for each supplied command under `Verify` and `Diff`. Claude print mode denies `--evidence "$(cat file)"`; give Claude workers `done <id> --turn <turn> --evidence-file <path>` and allow that exact command prefix. Leave out edit and diff rules for read-only Tasks. If Claude's Bash sandbox is enabled, include the absolute state directory in `sandbox.filesystem.allowWrite` on launch and resume. Save the returned `session_id`.
+- On a user turn in the Claude desktop app's Code tab, prefer a `start_session` side session in the worktree; store its ID. On a question, confirm the turn is idle before recording the exit and send the follow-up to that session. When the Dispatch ends, verify shutdown via host session state and stop controls before releasing the slot; a preserved session stays idle once team-up's execution ends.
+- On a notification or session-message turn there, use `Agent` with `isolation: worktree` (host-returned ID and worktree) or a Codex worker. If the host discards the worktree or can't resume the Agent, report the blocker and confirm shutdown before retrying. Side-session cards then need a user action to start.
+- Claude CLI worker: set `python` and `script` to the brief's exact unquoted paths. Build `--allowedTools` from the DB command prefix, `Edit only` paths, and one exact `Bash(<command>)` per `Verify` and `Diff` command; omit edit and diff rules for read-only Tasks. Print mode denies `--evidence "$(cat file)"`, so allow `done <id> --turn <turn> --evidence-file <path>`. With Claude's Bash sandbox on, add the absolute state directory to `sandbox.filesystem.allowWrite` on launch and resume. Save the `session_id`.
 
-In `claude -p`, `--allowedTools` accepts path-scoped `Edit` rules that cover both `Edit` and `Write`. Use paths relative to the worker's worktree, such as `Edit(./src/**)`. For an absolute path, use `Edit(//path/to/worktree/src/**)`. [Print-mode allow rules](https://code.claude.com/docs/en/headless#create-a-commit) [File permission patterns](https://code.claude.com/docs/en/permissions#read-and-edit)
+In `claude -p`, path-scoped `Edit` rules in `--allowedTools` cover `Edit` and `Write`: `Edit(./src/**)` relative to the worktree, `Edit(//path/to/worktree/src/**)` absolute. [Print-mode allow rules](https://code.claude.com/docs/en/headless#create-a-commit) [File permission patterns](https://code.claude.com/docs/en/permissions#read-and-edit)
 
-For a Task with `Edit only: greet.py, test_greet.py` and `Verify: /usr/bin/python3 -m unittest`, give the worker the commands below. Each line is a separate Bash call. Run the last two commands only for the respective files listed as untracked (`??`) by status.
+For `Edit only: greet.py, test_greet.py` and `Verify: /usr/bin/python3 -m unittest`, one Bash call per line; the last two only for files status marks untracked (`??`):
 
 ```sh
 /usr/bin/python3 -m unittest
@@ -16,7 +16,7 @@ git --no-pager diff --no-index --no-ext-diff --no-textconv --binary -- /dev/null
 git --no-pager diff --no-index --no-ext-diff --no-textconv --binary -- /dev/null test_greet.py
 ```
 
-Use these rules in Bash or Zsh.
+Bash or Zsh:
 
 ```sh
 allowed_tools=(
@@ -36,7 +36,7 @@ allowed_tools=(
 )
 ```
 
-Resume in the same worktree. Reapply the rules for the follow-up brief.
+Resume in the same worktree with the rules:
 
 ```sh
 (
@@ -46,4 +46,4 @@ Resume in the same worktree. Reapply the rules for the follow-up brief.
 )
 ```
 
-After each turn, the coordinator must check JSON `permission_denials` and the corresponding DB writes, even if Claude exits with code 0. A denial that blocks the Task becomes a worker question. If the denial also prevents the worker from recording its question, use the saved JSON to identify the blocker. Preserve the JSON output in the worker log and resolve the permission issue before resuming.
+Each turn, even on exit 0, check JSON `permission_denials` against DB writes. A blocking denial becomes a question (if unrecorded, read the saved JSON). Keep the JSON in the worker log; fix permissions before resuming.

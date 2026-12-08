@@ -23,4 +23,4 @@ Run `"$helper" drive "$sandbox" progress` after launch and doctor.
 ## Gotchas
 
 - Binary files count as files and contribute zero lines. An omitted step preserves the last reported step.
-- See [progress updates](../../../../plugin/skills/team-up/scripts/team_up.py#L855), [diff stats](../../../../plugin/skills/team-up/scripts/team_up_board.py#L78), and [the coordinator guide](../../../../plugin/references/team-up.md#L104).
+- See [progress updates](../../../../plugin/skills/team-up/scripts/team_up.py#L855), [diff stats](../../../../plugin/skills/team-up/scripts/team_up_board.py#L78), and [the coordinator guide](../../../../plugin/references/team-up.md#L100).
