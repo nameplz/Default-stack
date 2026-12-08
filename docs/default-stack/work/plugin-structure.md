@@ -26,7 +26,8 @@ default-stack/                      # 저장소 루트 = 마켓플레이스 루�
 │       ├── ship-it.md
 │       ├── formal.md
 │       ├── explore.md
-│       ├── team-up.md
+│       ├── team-up.md              # team-up 공통 절차
+│       ├── team-up/                # 호스트·워커별 절차 (해당할 때만 읽음)
 │       └── pstack.md               # pstack 위치 찾기와 읽는 방법 (pstack을 쓰는 스킬 공통)
 ├── tests/
 │   └── team-up/                    # team-up 테스트와 fixtures/ (배포 대상 아님)

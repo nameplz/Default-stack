@@ -7,4 +7,4 @@
 5. 각 `test_*.json`에 호출 횟수와 PID, brief 일치 여부, DB 상태가 남는다. 프롬프트 원문은 보존하지 않는다.
 6. 첫 턴의 가짜 Codex가 없는 인터프리터를 가리키도록 한다. `codex-turn`이 `created: false`를 기록한 뒤 `stop` 또는 `abandon --reason`을 호출한다. `codex-reconcile`이 각각 `stopped` 또는 `abandoned`로 닫고 다음 Task가 슬롯을 받는지 확인한다.
 
-실제 검증은 승인된 Codex CLI 셸에서 [호스트 절차](../../../../plugin/references/team-up.md#codex-워커의-수동-재개)를 따로 실행한다. 일회용 저장소와 DB에서 첫 턴에 짧은 일반 요청을 보내고, 재개 턴에서 직전 문맥을 기억하는지 확인한다. 두 호출의 종료 코드와 터미널 이벤트, 동일 Dispatch·세션 여부와 PID만 증거에 남긴다.
+실제 검증은 승인된 Codex CLI 셸에서 [호스트 절차](../../../../plugin/references/team-up/resume.md#codex-워커의-수동-재개)를 따로 실행한다. 일회용 저장소와 DB에서 첫 턴에 짧은 일반 요청을 보내고, 재개 턴에서 직전 문맥을 기억하는지 확인한다. 두 호출의 종료 코드와 터미널 이벤트, 동일 Dispatch·세션 여부와 PID만 증거에 남긴다.
