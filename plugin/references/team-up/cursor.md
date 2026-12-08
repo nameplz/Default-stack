@@ -2,27 +2,27 @@
 
 ## Cursor coordinator
 
-Use the Cursor editor Agent chat or start interactive Grok Build with `grok --cwd "$repo"` in the target repository.
+Use the Cursor editor Agent chat or interactive Grok Build (`grok --cwd "$repo"`) in the target repository.
 
-Use the same DB commands as the Claude, Codex, and agy hosts. Open the Run with `init`, `run-create`, and `task-create`. Dispatch workers with `reserve` and `begin`. Launch `cursor` with `worker-turn` and use `worker-reconcile` to record its session and exit. Use `started`, `turn-ended`, and `exited` for workers managed without the wrapper. Track work with `wait`, `ack`, and `status`. Finish with `delivered` and `cleanup`.
+DB commands match the Claude, Codex, and agy hosts: `init`, `run-create`, `task-create`; `reserve`, `begin`; `worker-turn` to launch `cursor` and `worker-reconcile` to record its session and exit; `started`, `turn-ended`, `exited` for workers outside the wrapper; `wait`, `ack`, `status`; `delivered`, `cleanup`.
 
-Launch `claude`, `codex`, `cursor`, and `agy` workers as background shell jobs in the prepared worktree. Save each worker's PID and process start identity, and the paths of its output and exit-status files. Poll with `wait <run-id> --timeout 30`. After each return, reconcile questions, `done` reports, and exits, then pass the returned cursor to `ack`. Record `exited` only after confirming the actual exit code. There is no host notification. Worker completion does not start a new coordinator turn.
+Run `claude`, `codex`, `cursor`, and `agy` workers as background shell jobs in the worktree, saving PID, start identity, and output and exit-status paths. Poll `wait <run-id> --timeout 30`, reconcile questions, `done` reports, and exits, then `ack` the cursor. Record `exited` only with a confirmed code. Without host notification, completion starts no turn.
 
 Background shell job survival in the Cursor editor agent is unverified.
 
-Keep the coordinator turn active while workers run when possible. If you end a Grok Build turn, save its session ID. In the target repository, `grok sessions list` lists recent sessions. Resume the coordinator session and name the Run ID and absolute DB path. In the Cursor editor, reopen the saved Agent chat.
+Keep the turn active while workers run if possible. If a Grok Build turn ends, save its session ID (`grok sessions list` shows recent ones) and resume it naming the Run ID and absolute DB path. In Cursor, reopen the saved Agent chat.
 
 ```sh
 grok --cwd "$repo" --resume "$session_id"
 ```
 
-On restart, check `status`, verify each worker using its saved PID and process start identity, and read its saved output and exit-status files. Keep the slot reserved while liveness is unknown.
+On restart, check `status`, verify workers by saved PID and start identity, and read their output and exit-status files. Keep the slot reserved while liveness is unknown.
 
 ## Cursor worker
 
-Use `cursor` as the Task's worker type and install the official `grok` binary on the coordinator's PATH. Sign in with `grok login`. Finish any active legacy Cursor turns with their original launcher before updating. Existing Cursor CLI session IDs cannot be resumed by Grok Build. Use a fresh Dispatch for the Task.
+Use worker type `cursor` with the official `grok` binary on the coordinator's PATH, signed in via `grok login`. Finish legacy Cursor turns with their original launcher before updating; Grok Build can't resume Cursor CLI session IDs, so use a fresh Dispatch.
 
-Review the prepared worktree's Grok configuration and hooks before authorizing its launch. Add the worker's approved commands to `.grok/config.toml` at the worktree root. Keep per-Dispatch rules out of the patch with `/.grok/config.toml` in the Git common directory's `info/exclude`. Keep the evidence file in the worktree at an excluded path for `done --evidence-file`.
+Review the worktree's Grok configuration and hooks before authorizing launch. Put approved commands in `.grok/config.toml` at the worktree root and add `/.grok/config.toml` to the Git common directory's `info/exclude`. Keep the `done --evidence-file` file at an excluded worktree path.
 
 ```toml
 [permission]
@@ -34,21 +34,21 @@ allow = [
 ]
 ```
 
-Use the exact absolute Python, script, and DB paths from the worker brief. Narrow the allow rules to the approved commands for the Task. A matching deny rule takes precedence. Grok Build also loads trusted `.claude/settings.json` permission rules. In the local probe, neither trust nor an allow rule in `.cursor/cli.json` approved a shell call.
+Use the brief's exact absolute paths and narrow rules to the Task's commands; a matching deny wins. Grok Build also loads trusted `.claude/settings.json` rules. In the local probe, neither trust nor a `.cursor/cli.json` allow rule approved a shell call.
 
-Run `worker-turn` after `begin` and use `worker-reconcile` after the shell job exits. The launcher uses the following invocation in the assigned worktree. `--trust` loads the reviewed project rules. The CLI uses its own login and applies any configured OS sandbox.
+Run `worker-turn` after `begin` and `worker-reconcile` after exit. The launcher runs this in the worktree; `--trust` loads the reviewed rules, with the CLI's own login and any OS sandbox.
 
 ```sh
 grok --cwd "$worktree" --trust --permission-mode dontAsk --no-memory \
   --output-format stream-json -p < "$brief_file"
 ```
 
-For a follow-up use the same worktree and add `--resume "$session_id"` before `-p`. The wrapper supplies the saved session ID. Use the normal [automatic resume procedure](resume.md#정상-미완료-턴-자동-재개) for an opted-in Codex CLI Run.
+Follow-ups add `--resume "$session_id"` before `-p` in the same worktree; the wrapper supplies the ID. An opted-in Codex CLI Run uses the normal [automatic resume procedure](resume.md#정상-미완료-턴-자동-재개).
 
-Grok Build 2.0.6 (945b2101f8a1, public 1.0.97, unified) emitted `system.init` with a UUID in `session_id`. `tool_call.started` and `tool_call.completed` carried the same session and call IDs. The final `result.success` had `is_error: false`. An explicit deny produced `tool_call.function.result.error.rejected: true` even when the CLI ended with a successful result and exit 0. A call requiring interactive approval produced the same rejection and a `permission required:` diagnostic when no final result was emitted. An unknown resume ID failed with exit 1 and `Error: No session found with ID:`.
+Grok Build 2.0.6 (945b2101f8a1, public 1.0.97, unified) emitted `system.init` with a UUID `session_id`; `tool_call.started` and `tool_call.completed` shared session and call IDs; the final `result.success` had `is_error: false`. An explicit deny gave `tool_call.function.result.error.rejected: true` despite success and exit 0. A call needing interactive approval gave the same rejection plus `permission required:` when no final result came. An unknown resume ID exited 1 with `Error: No session found with ID:`.
 
-The saved session state is under `~/.grok/agent-host/sessions/<uuid>/` or the equivalent directory under `GROK_HOME`. The wrapper checks `session.sqlite` and the worktree in `meta.json` before resume. It also checks the execution settings, including permission rules, remembered grants, sandbox profiles, hook definitions, and the file named by `GROK_CONFIG_PATH`. Each launch explicitly trusts the reviewed worktree, so changes to the shared folder trust registry do not invalidate an otherwise identical launch. A resumed turn keeps the original `session_id` and prior context. A successful turn with a rejected tool call cannot auto-resume.
+Sessions live in `~/.grok/agent-host/sessions/<uuid>/` or under `GROK_HOME`. Before resume the wrapper checks `session.sqlite`, the `meta.json` worktree, and execution settings: permission rules, remembered grants, sandbox profiles, hooks, and the `GROK_CONFIG_PATH` file. Explicit per-launch trust makes folder trust registry changes harmless. A resumed turn keeps its `session_id` and context. A successful turn with a rejected tool call can't auto-resume.
 
-Tool approvals and OS sandbox policy apply independently. The `workspace` sandbox applies filesystem restrictions, so check that the approved profile permits the external state DB and its SQLite sidecar files before launching. Under a Codex shell that already had an OS sandbox, Grok Build refused to apply its own `workspace` profile and exited 1. The same profile initialized from a host shell outside that sandbox. [Grok Build sandbox profiles](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/18-sandbox.md)
+Tool approvals and OS sandbox are independent; confirm the `workspace` profile permits the external state DB and SQLite sidecars. Inside a sandboxed Codex shell, Grok Build refused its `workspace` profile and exited 1; from an unsandboxed host shell it initialized. [Grok Build sandbox profiles](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/18-sandbox.md)
 
 Use the Codex or Claude procedure for `review-main` placement.
