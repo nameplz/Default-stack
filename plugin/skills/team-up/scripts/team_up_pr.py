@@ -8,6 +8,8 @@ import subprocess
 import sys
 
 from team_up_db import (
+    PR_INFO_EVENTS,
+    PR_POLICIES,
     StateError,
     common_dir,
     dispatch_row,
@@ -22,11 +24,9 @@ from team_up_db import (
 )
 
 
-PR_POLICIES = ("auto", "hold", "manual")
 PR_FIX_LIMIT = 3
 PR_VIEW_FIELDS = ("headRefOid,statusCheckRollup,mergeable,mergeStateStatus,autoMergeRequest,"
                   "state,mergeCommit,files,url,baseRefName,changedFiles")
-PR_INFO_EVENTS = ("pr-checks-passed", "pr-behind", "pr-merged", "pr-closed", "pr-policy-downgraded")
 
 
 def gh(directory, *args):
