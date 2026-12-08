@@ -10,7 +10,7 @@ Follow [core](../../references/team-up.md); [Identify the host](../../references
 
 Same-session resume defaults to manual. With user consent, an active Codex CLI coordinator can use `run-create --auto-continue` for one normal incomplete turn (Codex `exec`, Claude CLI and Grok Build `stream-json`, agy print). Usage-limit auto-reservation is off. [Manual resume](../../references/team-up/resume.md#codex-워커의-수동-재개), [automatic resume](../../references/team-up/resume.md#정상-미완료-턴-자동-재개), [usage limits](../../references/team-up/usage-limits.md#워커-사용-한도).
 
-As needed:
+Always read the core `team-up.md`. Read a file under `references/team-up/` only when it applies.
 
 - [codex-coordinator.md](../../references/team-up/codex-coordinator.md): Codex CLI coordinator
 - [agy.md](../../references/team-up/agy.md): agy coordinator, Tasks

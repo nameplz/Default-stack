@@ -75,7 +75,7 @@ Keep `AGENTS.md` as the source of truth, with:
 - Check saved feedback on correction. Use Claude Code memory, `~/.codex/corrections.md`, `~/.cursor/corrections.md`, or `~/.gemini/corrections.md` (agy). Append `date | repo | correction` for new entries. Flag repeats and suggest pstack `correct`. Run it only with user approval.
 - The table `| Rule | Enforced by | Past mistake it catches |`, with commit hashes where any.
 
-Add `@AGENTS.md` to `CLAUDE.md` and preserve its content.
+Add `@AGENTS.md` to `CLAUDE.md` and preserve its content. Don't copy the same text into both files.
 
 ## 7. Finish
 
