@@ -10,7 +10,7 @@ import time
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "team_up.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "plugin/skills/team-up/scripts/team_up.py"
 THREAD = "00000000-0000-4000-8000-000000000001"
 
 
