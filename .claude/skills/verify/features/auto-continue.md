@@ -1,10 +1,6 @@
 # Run 동의에 따른 자동 재개
 
-[verify 스킬](../SKILL.md)의 launch, doctor, cleanup 절차로 일회용 저장소와 DB를 사용한다.
-
-```sh
-.claude/skills/verify/scripts/sandbox.py drive "$sandbox" auto-continue
-```
+[verify 스킬](../SKILL.md)의 단일 진입점인 `scripts/verify`가 일회용 저장소와 DB에서 `auto-continue` 여정을 실행한다.
 
 합성 워커가 Claude CLI, Codex exec, Grok Build stream-json, agy print의 JSONL과 stderr를 내보내고 실제 프로세스로 종료한다. 래퍼와 코디네이터 명령은 저장소의 CLI를 사용한다.
 
@@ -27,4 +23,4 @@
 
 실호스트는 일회용 저장소와 절대 DB에서 소량의 일반 요청으로 따로 검증한다. 승인된 Codex 호스트 셸에서 Claude, Codex, Grok Build의 정상 종료와 같은 세션 재개를 확인한다. agy 정상 미완료 턴의 자동 재개를 한 번 확인한다. Claude 권한 거부와 Grok Build 거부 이벤트, Codex 실행 승인 거절 뒤 픽업을 확인한다. 증거에는 판독 결과와 호출 횟수를 기록하고 프롬프트, 계정 정보, 원문 스트림은 가린다.
 
-Grok Build의 실제 첫 실행, 재개, 권한 거부는 [실호스트 여정](grok-live.md)으로 실행한다.
+Grok Build의 첫 실행, 재개, 권한 거부는 [Grok Build 워커 여정](grok-live.md)으로 실행한다.
