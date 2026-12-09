@@ -234,9 +234,6 @@ def main():
     checks = CHECKS + tuple((name, partial(check_journey, name, evidence / name)) for name in journeys)
     failed = []
     for name, check in checks:
-        if name == "grok-live":
-            print(f"skip {name} (requires the real Grok CLI)", flush=True)
-            continue
         errors = check(base)
         print(f"{'FAIL' if errors else 'ok  '} {name}", flush=True)
         for error in errors:
