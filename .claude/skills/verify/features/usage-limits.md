@@ -4,7 +4,7 @@
 
 | 확인 | 증거 |
 | --- | --- |
-| Claude·Codex의 분류와 보드 표시, Grok Build의 미확인 신호 처리, 기본 자동 예약 0건 | `production-disabled.json` |
+| Claude·Codex의 분류와 보드 표시, Grok Build의 미확인 신호 처리, 기본 자동 예약 0건 | `production-disabled.json`, `commands.jsonl` |
 | UTC·현지 시각, 자정, 뉴욕 DST 중복과 누락, 일반 429·경고·중간 재시도·초과 사용·agy 초기화 오류 | `commands.jsonl`의 마스킹 fixture 재생 결과 |
 | 복수 차단 창 중 가장 늦은 리셋과 지터, ack 후 기한 조회, 재차 차단, 절대 마감 | `deadline-and-jitter.json` |
 | 승인 없는 기동 거부와 취득 반환, 취소 후 중복 기동 방지 | `cancel-and-approval.json` |

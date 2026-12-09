@@ -26,4 +26,4 @@ Run `"$helper" drive "$sandbox" board` after launch and doctor.
 ## Gotchas
 
 - The slot count appears in the HTML header. Text and JSON expose Task grouping.
-- Grouping and occupancy are implemented in [the CLI](../../../../plugin/skills/team-up/scripts/team_up_board.py#L221) and [slot accounting](../../../../plugin/skills/team-up/scripts/team_up_db.py#L452). See [the coordinator guide](../../../../plugin/references/team-up.md#L94).
+- Grouping and occupancy are implemented in [the CLI](../../../../plugin/skills/team-up/scripts/team_up_board.py#L221) and [slot accounting](../../../../plugin/skills/team-up/scripts/team_up_db.py#L470). See [the coordinator guide](../../../../plugin/references/team-up.md#L94).
