@@ -21,6 +21,4 @@
 - `uncreated-question-follow-up.json`과 `uncreated-completion-follow-up.json`에서 토큰 없이 `begin`한 후속 턴의 자식 생성 실패를 확인한다. `worker-reconcile`은 턴을 `incomplete`로 닫고 슬롯을 반환한다.
 - `abandoned-completion.json`에서 워커가 살아 있을 때 `done`과 `abandon --reason`을 순서대로 기록한다. 호스트 종료를 반영한 뒤 결과가 `abandoned`이고 Task의 `completed_at`이 비어 있으며 `--after` 후속 Task 예약이 대기 중인지 확인한다.
 
-실호스트는 일회용 저장소와 절대 DB에서 소량의 일반 요청으로 따로 검증한다. 승인된 Codex 호스트 셸에서 Claude, Codex, Grok Build의 정상 종료와 같은 세션 재개를 확인한다. agy 정상 미완료 턴의 자동 재개를 한 번 확인한다. Claude 권한 거부와 Grok Build 거부 이벤트, Codex 실행 승인 거절 뒤 픽업을 확인한다. 증거에는 판독 결과와 호출 횟수를 기록하고 프롬프트, 계정 정보, 원문 스트림은 가린다.
-
-Grok Build의 첫 실행, 재개, 권한 거부는 [Grok Build 워커 여정](grok-live.md)으로 실행한다.
+`scripts/verify`는 [Grok Build 워커 여정](grok-live.md)에서도 첫 실행, 재개, 권한 거부를 확인한다.
