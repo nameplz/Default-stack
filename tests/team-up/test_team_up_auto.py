@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import select
+import selectors
 import sqlite3
 import subprocess
 import sys
@@ -58,11 +58,12 @@ for line in proto_in:
 
 
 class _WarmCli:
-    def __init__(self):
+    def __init__(self, server_script=_WARM_CLI_SERVER):
         self.lock = threading.Lock()
+        self.server_script = server_script
         self.process = None
 
-    def close(self):
+    def close(self, *, kill=False):
         process, self.process = self.process, None
         if process is None:
             return
@@ -71,47 +72,86 @@ class _WarmCli:
                 process.stdin.close()
         except OSError:
             pass
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            process.kill()
+        if kill:
+            try:
+                process.kill()
+            except OSError:
+                pass
             process.wait()
+        else:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
         if process.stdout:
-            process.stdout.close()
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
 
     def _ensure(self):
         if self.process is None or self.process.poll() is not None:
             self.close()
             self.process = subprocess.Popen(
-                [sys.executable, "-c", _WARM_CLI_SERVER, str(SCRIPT)],
+                [sys.executable, "-c", self.server_script, str(SCRIPT)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True,
+                bufsize=0,
             )
+            os.set_blocking(self.process.stdin.fileno(), False)
+            os.set_blocking(self.process.stdout.fileno(), False)
         return self.process
 
+    def _write_all(self, fd, data, deadline, command, timeout):
+        written = 0
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_WRITE)
+            while written < len(data):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    self.close(kill=True)
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    written += os.write(fd, data[written:])
+                except BlockingIOError:
+                    continue
+
+    def _read_line(self, fd, deadline, command, timeout):
+        chunks = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while b"\n" not in chunks:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    self.close(kill=True)
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    return b""
+                chunks.extend(chunk)
+        return bytes(chunks).split(b"\n", 1)[0]
+
     def run(self, command, argv, cwd, env, timeout=15):
+        deadline = time.monotonic() + timeout
         process = self._ensure()
+        encoded = (json.dumps({"argv": argv, "cwd": str(cwd), "env": env}) + "\n").encode("utf-8")
         try:
-            process.stdin.write(json.dumps({"argv": argv, "cwd": str(cwd), "env": env}) + "\n")
-            process.stdin.flush()
+            self._write_all(process.stdin.fileno(), encoded, deadline, command, timeout)
+            line = self._read_line(process.stdout.fileno(), deadline, command, timeout)
         except BrokenPipeError:
-            self.close()
+            self.close(kill=True)
             return subprocess.run(command, cwd=cwd, env=env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-        ready, _, _ = select.select([process.stdout], [], [], timeout)
-        if not ready:
-            process.kill()
-            process.wait()
-            self.close()
-            raise subprocess.TimeoutExpired(command, timeout)
-        line = process.stdout.readline()
         if not line:
-            self.close()
+            self.close(kill=True)
             return subprocess.run(command, cwd=cwd, env=env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-        payload = json.loads(line)
+        payload = json.loads(line.decode("utf-8"))
         return subprocess.CompletedProcess(command, payload["returncode"], payload["stdout"], payload["stderr"])
 
 
@@ -1144,3 +1184,25 @@ sys.exit(team_up.main())
                 self.claim(code=1)
                 attempt = self.cli("status", 1)["resume_attempts"][0]
                 self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+
+class WarmCliTest(unittest.TestCase):
+    def test_unresponsive_warm_cli_times_out_and_reaps_worker(self):
+        stalled_servers = {
+            "silent": ("import sys, time\nsys.stdin.readline()\ntime.sleep(30)\n", ["--version"]),
+            "mid-response": ("import sys, time\nsys.stdin.readline()\nsys.stdout.write('{\"returncode\":')\nsys.stdout.flush()\ntime.sleep(30)\n", ["--version"]),
+            "blocked-write": ("import time\ntime.sleep(30)\n", ["x" * (1024 * 1024)]),
+        }
+        for case, (script, argv) in stalled_servers.items():
+            with self.subTest(case=case):
+                worker = _WarmCli(server_script=script)
+                self.addCleanup(worker.close, kill=True)
+                process = worker._ensure()
+                command = [sys.executable, str(SCRIPT), *argv]
+                started = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    worker.run(command, argv, os.getcwd(), dict(os.environ), timeout=0.25)
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 1.5)
+                self.assertIsNone(worker.process)
+                self.assertIsNotNone(process.poll())
