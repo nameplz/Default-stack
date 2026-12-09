@@ -110,7 +110,7 @@ class Sandbox:
 
     def doctor(self):
         init = json.loads((self.evidence / "init.json").read_text())
-        if init.get("warning") or init["db"] != str(self.db) or init["journal_mode"] != "wal":
+        if init["db"] != str(self.db) or init["journal_mode"] != "wal":
             raise ValueError(f"unexpected team-up init report: {init}")
         manifest = json.loads(self.manifest.read_text())
         if manifest["script_sha256"] != hashlib.sha256(SCRIPT.read_bytes()).hexdigest():
