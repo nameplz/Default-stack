@@ -19,6 +19,7 @@ SUCCESS = {"codex": "turn.completed", "claude": "result.success", "cursor": "res
 STDERR_DENIAL = re.compile(
     r"^(?:error:\s*)?(?:permission denied|approval (?:required|denied)|user rejected)", re.I,
 )
+GROK_DENIAL = re.compile(r"Denied by permission policy|^No one can approve this action")
 STDERR_FAILURE = re.compile(r"^(?:error|fatal|ActionRequiredError)\s*:", re.I)
 STDERR_LIMIT = {"codex": CODEX_LIMIT, "claude": CLAUDE_LIMIT}
 POLICY_SETTINGS = {
@@ -223,13 +224,36 @@ def worker_command(worker, binary, dispatch, state_dir, git_dir, session, option
     return command
 
 
+def grok_messages(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from grok_messages(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from grok_messages(item)
+
+
+def grok_denied(result):
+    if not isinstance(result, dict):
+        return False
+    if "rejected" in result or "permissionDenied" in result:
+        return True
+    for error in (result.get("error"), (result.get("spawnError") or {}).get("error")):
+        if isinstance(error, dict) and error.get("rejected") is True:
+            return True
+        if any(GROK_DENIAL.search(message) for message in grok_messages(error)):
+            return True
+    return False
+
+
 def grok_rejected(event):
     if event["type"] != "tool_call" or event.get("subtype") != "completed":
         return False
     call = event["tool_call"]
-    result = call.get("result") or call["function"]["result"]
-    error = result.get("error")
-    return isinstance(error, dict) and error.get("rejected") is True
+    payloads = [call, *(value for value in call.values() if isinstance(value, dict))]
+    return any(grok_denied(payload.get("result")) for payload in payloads)
 
 
 def print_terminal(path, worker):

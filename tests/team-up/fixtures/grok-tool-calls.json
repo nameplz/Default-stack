@@ -1,0 +1,12 @@
+{
+  "version": "grok 2.0.15 (f5c6f2a85b5a, public 1.0.106) [unified]",
+  "success": {
+    "shell": {"shellToolCall":{"args":{"command":"/usr/bin/true","description":"[masked]"},"result":{"success":{"command":"/usr/bin/true","stdout":"","outputTruncated":false,"outputTotalBytes":"0"},"isBackground":false}},"startedAtMs":"1","completedAtMs":"2"},
+    "read-os-permission": {"readToolCall":{"args":{"path":"/repo/locked.txt"},"result":{"error":{"errorMessage":"Permission denied"}}},"startedAtMs":"1","completedAtMs":"2"}
+  },
+  "denied": {
+    "shell-deny-rule": {"shellToolCall":{"args":{"command":"/usr/bin/touch /repo/denied-marker","description":"[masked]"},"result":{"spawnError":{"command":"/usr/bin/touch /repo/denied-marker","error":"Denied by permission policy: deny rule on bash matching \"/usr/bin/touch /repo/denied-marker\""}}},"startedAtMs":"1","completedAtMs":"2"},
+    "shell-no-approver": {"shellToolCall":{"args":{"command":"/usr/bin/touch /repo/unlisted-marker","description":"[masked]"},"result":{"spawnError":{"command":"/usr/bin/touch /repo/unlisted-marker","error":"No one can approve this action in a non-interactive session, so it was not run. Do not retry it."}}},"startedAtMs":"1","completedAtMs":"2"},
+    "write-deny-rule": {"function":{"name":"write","arguments":"{}","result":{"error":[{"type":"content","content":{"type":"text","text":"Write permission denied: /repo/note.txt: Denied by permission policy: deny rule on edit"}}]}},"startedAtMs":"1","completedAtMs":"2"}
+  }
+}

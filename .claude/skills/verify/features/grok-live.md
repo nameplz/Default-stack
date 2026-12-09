@@ -17,4 +17,4 @@ sandbox=$("$helper" launch "$evidence" --live-grok)
 4. Launch another Task with an explicit `Bash` deny rule in `.grok/config.toml`. Require `approval-blocked`, no marker file, and no due resume.
 5. Keep `grok-live.json`, `commands.jsonl`, and `verdict.json` after cleanup. The report records the Grok version, session continuity, event types, wrapper command exits, and child exit codes. Keep raw worker streams in the private disposable directory. Store no prompts, credentials, or claim tokens in shared fixtures.
 
-On Grok Build 2.0.6, an explicit denial can leave child exit 0 and `result.success`. Inspect `tool_call.function.result.error.rejected` or the wrapper's `approval-blocked` classification. If the host denies the requested launch or sandbox profile, record the exact error.
+An explicit denial can leave child exit 0 and `result.success`. Check the wrapper's `approval-blocked` classification. Grok Build 2.0.6 flagged it at `tool_call.function.result.error.rejected`; 2.0.15 reports `Denied by permission policy:` in `tool_call.shellToolCall.result.spawnError.error`. If the host denies the requested launch or sandbox profile, record the exact error.
