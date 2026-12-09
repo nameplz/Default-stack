@@ -188,9 +188,7 @@ class ModelEffortBoardTest(TeamUpTest):
 
 
 def load_tests(loader, standard_tests, pattern):
-    suite = unittest.TestSuite()
-    suite.addTests(loader.loadTestsFromTestCase(TeamUpBoardTest))
-    suite.addTests(loader.loadTestsFromTestCase(StoppedQuestionBoardTest))
-    suite.addTests(loader.loadTestsFromTestCase(ClosedFailureBoardTest))
-    suite.addTests(loader.loadTestsFromTestCase(ModelEffortBoardTest))
+    suite = loader.loadTestsFromTestCase(TeamUpBoardTest)
+    for case in (StoppedQuestionBoardTest, ClosedFailureBoardTest, ModelEffortBoardTest):
+        suite.addTests(case(name) for name in vars(case) if name.startswith("test_"))
     return suite

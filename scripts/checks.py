@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import io
 import json
@@ -8,7 +9,9 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 import tokenize
+import unittest
 
 
 TESTS = "tests/team-up"
@@ -182,9 +185,75 @@ def check_comments(base):
     return errors
 
 
+RAN_TESTS = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+UNITTEST_NOISE = re.compile(r"^(?:[.EFsxu]+|-{70}|Ran \d+ tests? in .*|OK(?:\s+\(.*\))?)$")
+SHARD_RUNNER = (
+    "import sys, unittest; "
+    "tests_dir, index, expected_shards = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); "
+    "shards = list(unittest.TestLoader().discover(start_dir=tests_dir, top_level_dir=tests_dir)); "
+    "assert len(shards) == expected_shards, f'shard count {len(shards)} != {expected_shards}'; "
+    "result = unittest.TextTestRunner(verbosity=0).run(shards[index]); "
+    "sys.exit(0 if result.wasSuccessful() else 1)"
+)
+
+
+def discover_test_shards():
+    tests_dir = str((ROOT / TESTS).resolve())
+    suite = unittest.TestLoader().discover(start_dir=tests_dir, top_level_dir=tests_dir)
+    shards = list(suite)
+    return tests_dir, len(shards), suite.countTestCases()
+
+
+def run_test_shard(tests_dir, shard_count, index):
+    return index, subprocess.run(
+        [sys.executable, "-c", SHARD_RUNNER, tests_dir, str(index), str(shard_count)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+
+def extra_stderr(text):
+    lines = [line for line in text.splitlines() if line.strip() and not UNITTEST_NOISE.match(line)]
+    return "\n".join(lines) + "\n" if lines else ""
+
+
 def check_tests(base):
-    result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", TESTS], cwd=ROOT)
-    return [] if result.returncode == 0 else [f"unittest exited {result.returncode}; fix the failing tests above"]
+    tests_dir, shard_count, expected_count = discover_test_shards()
+    if shard_count == 0:
+        result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", TESTS], cwd=ROOT)
+        return [] if result.returncode == 0 else [f"unittest exited {result.returncode}; fix the failing tests above"]
+    started = time.monotonic()
+    workers = min(shard_count, max(os.cpu_count() or 1, 2))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(partial(run_test_shard, tests_dir, shard_count), range(shard_count)))
+    elapsed = time.monotonic() - started
+    total = 0
+    failed = []
+    for index, result in results:
+        if result.stdout:
+            sys.stdout.write(result.stdout)
+        match = RAN_TESTS.search(result.stderr)
+        if match:
+            total += int(match.group(1))
+        if result.returncode != 0:
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            failed.append(f"shard {index} exited {result.returncode}")
+        else:
+            remaining = extra_stderr(result.stderr)
+            if remaining:
+                sys.stderr.write(remaining)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if failed:
+        return [f"unittest failed ({', '.join(failed)}); fix the failing tests above"]
+    if total != expected_count:
+        return [f"unittest ran {total} tests, expected {expected_count} from discovery"]
+    noun = "test" if total == 1 else "tests"
+    print(f"----------------------------------------------------------------------\nRan {total} {noun} in {elapsed:.3f}s\n\nOK",
+          flush=True)
+    return []
 
 
 def sandbox_command(action, *args):

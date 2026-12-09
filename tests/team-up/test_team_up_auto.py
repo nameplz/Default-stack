@@ -1,16 +1,193 @@
+import atexit
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import selectors
+import signal
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
+import threading
 import time
 import unittest
 from urllib.parse import quote
 
 from test_team_up_resume import SCRIPT, THREAD
+
+_TRACK_WARM_CLI_SESSIONS = """
+import os
+import subprocess
+import sys
+
+sessions_fd = int(sys.argv.pop(2))
+os.set_inheritable(sessions_fd, False)
+
+def register_new_session():
+    os.write(sessions_fd, f"{os.getpid()}\\n".encode("ascii"))
+    os.setsid()
+
+class TrackedPopen(subprocess.Popen):
+    def __init__(self, *args, start_new_session=False, **kwargs):
+        if start_new_session:
+            kwargs["preexec_fn"] = register_new_session
+        super().__init__(*args, **kwargs)
+
+subprocess.Popen = TrackedPopen
+"""
+
+_WARM_CLI_SERVER = """
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sys
+
+proto_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
+proto_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+devnull_r = os.open(os.devnull, os.O_RDONLY)
+devnull_w = os.open(os.devnull, os.O_WRONLY)
+os.dup2(devnull_r, 0)
+os.dup2(devnull_w, 1)
+os.close(devnull_r)
+os.close(devnull_w)
+
+script = sys.argv[1]
+sys.path.insert(0, str(Path(script).resolve().parent))
+import team_up
+
+for line in proto_in:
+    request = json.loads(line)
+    argv = request["argv"]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    sys.argv = [script, *argv]
+    try:
+        os.chdir(request["cwd"])
+        os.environ.clear()
+        os.environ.update(request["env"])
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                returncode = team_up.main(argv)
+            except SystemExit as exc:
+                returncode = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir("/")
+    proto_out.write(json.dumps({"returncode": returncode, "stdout": stdout.getvalue(), "stderr": stderr.getvalue()}) + "\\n")
+    proto_out.flush()
+"""
+
+
+class _WarmCli:
+    def __init__(self, server_script=_WARM_CLI_SERVER):
+        self.lock = threading.Lock()
+        self.server_script = server_script
+        self.process = None
+        self.sessions = None
+
+    def _kill(self, process):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if process.poll() is None:
+                raise
+        process.wait()
+        self.sessions.seek(0)
+        for pid in self.sessions:
+            with suppress(ProcessLookupError):
+                os.killpg(int(pid), signal.SIGKILL)
+
+    def close(self, *, kill=False):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        with process.stdin, process.stdout, self.sessions:
+            if kill:
+                self._kill(process)
+            else:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._kill(process)
+        self.sessions = None
+
+    def _ensure(self):
+        if self.process is None or self.process.poll() is not None:
+            self.close()
+            self.sessions = TemporaryFile(mode="w+b", buffering=0)
+            fd = self.sessions.fileno()
+            try:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-c", _TRACK_WARM_CLI_SESSIONS + self.server_script, str(SCRIPT), str(fd)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                    pass_fds=(fd,),
+                    start_new_session=True,
+                )
+            except OSError:
+                self.sessions.close()
+                raise
+            os.set_blocking(self.process.stdin.fileno(), False)
+            os.set_blocking(self.process.stdout.fileno(), False)
+        return self.process
+
+    def _write_all(self, fd, data, deadline, command, timeout):
+        written = 0
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_WRITE)
+            while written < len(data):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    written += os.write(fd, data[written:])
+                except BlockingIOError:
+                    continue
+
+    def _read_line(self, fd, deadline, command, timeout):
+        chunks = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while b"\n" not in chunks:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    raise EOFError(f"Warm CLI closed before a complete reply for {command!r}")
+                chunks.extend(chunk)
+        return bytes(chunks).split(b"\n", 1)[0]
+
+    def run(self, command, argv, cwd, env, timeout=15):
+        deadline = time.monotonic() + timeout
+        process = self._ensure()
+        encoded = (json.dumps({"argv": argv, "cwd": str(cwd), "env": env}) + "\n").encode("utf-8")
+        try:
+            self._write_all(process.stdin.fileno(), encoded, deadline, command, timeout)
+            line = self._read_line(process.stdout.fileno(), deadline, command, timeout)
+            payload = json.loads(line)
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, timeout)
+        except (OSError, EOFError, ValueError, subprocess.TimeoutExpired):
+            self.close(kill=True)
+            raise
+        self.sessions.seek(0)
+        self.sessions.truncate()
+        return subprocess.CompletedProcess(command, payload["returncode"], payload["stdout"], payload["stderr"])
+
+
+_WARM_CLI = _WarmCli()
+atexit.register(_WARM_CLI.close)
 
 
 FIXTURES = Path(__file__).with_name("fixtures") / "worker-exits.json"
@@ -204,7 +381,15 @@ class AutoHostFixture:
 
     def cli(self, *args, code=0, mode="normal"):
         command, kwargs = self.command(*args, mode=mode)
-        result = subprocess.run(command, **kwargs, timeout=15)
+        if (Path(command[1]).resolve() == SCRIPT.resolve()
+                and (not args or str(args[0]) != "wait")
+                and _WARM_CLI.lock.acquire(blocking=False)):
+            try:
+                result = _WARM_CLI.run(command, command[2:], kwargs["cwd"], kwargs["env"], timeout=15)
+            finally:
+                _WARM_CLI.lock.release()
+        else:
+            result = subprocess.run(command, **kwargs, timeout=15)
         self.assertEqual(result.returncode, code, result.stderr or result.stdout)
         return result.stderr if code else json.loads(result.stdout)
 
@@ -1030,3 +1215,93 @@ sys.exit(team_up.main())
                 self.claim(code=1)
                 attempt = self.cli("status", 1)["resume_attempts"][0]
                 self.assertEqual((attempt["state"], attempt["action_reason"]), ("failed", "resume-context-changed"))
+
+
+class WarmCliTest(unittest.TestCase):
+    def test_partial_reply_eof_does_not_replay_request_or_extend_deadline(self):
+        with TemporaryDirectory() as directory:
+            count = Path(directory) / "calls"
+            effect = f"""
+from pathlib import Path
+import sys, time
+
+with Path({str(count)!r}).open("a") as calls:
+    calls.write("call\\n")
+time.sleep(.23)
+"""
+            server = _WarmCli(server_script="""
+import json, sys
+if json.loads(sys.stdin.readline())["argv"]:
+    print('{"returncode":0,"stdout":"recovered","stderr":""}', flush=True)
+    sys.exit()
+""" + effect +
+                              "print('{', end='', flush=True)")
+            self.addCleanup(server.close, kill=True)
+            server._ensure()
+            command = [sys.executable, "-c", effect]
+            started = time.monotonic()
+            try:
+                with self.assertRaises(EOFError):
+                    server.run(command, [], directory, dict(os.environ), timeout=.35)
+            finally:
+                self.assertEqual((time.monotonic() - started < .45, count.read_text().splitlines()),
+                                 (True, ["call"]))
+            result = server.run(command, ["recover"], directory, dict(os.environ))
+            self.assertEqual((result.returncode, result.stdout), (0, "recovered"))
+
+    def test_warm_cli_timeout_kills_detached_worker_and_grandchild(self):
+        with TemporaryDirectory() as directory:
+            pids_file = Path(directory) / "pids"
+            detached = """
+import os, subprocess, sys, time
+from pathlib import Path
+
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path(sys.argv[1]).write_text(f"{os.getpid()} {grandchild.pid}")
+time.sleep(30)
+"""
+            server = _WarmCli(server_script=f"""
+import subprocess, sys, time
+
+sys.stdin.readline()
+subprocess.Popen([sys.executable, "-c", {detached!r}, {str(pids_file)!r}], start_new_session=True)
+time.sleep(30)
+""")
+            self.addCleanup(server.close, kill=True)
+            process = server._ensure()
+            reply = os.dup(process.stdout.fileno())
+            self.addCleanup(os.close, reply)
+            command = [sys.executable, str(SCRIPT), "--version"]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                server.run(command, command[2:], directory, dict(os.environ), timeout=.5)
+            pids = [int(pid) for pid in pids_file.read_text().split()]
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(reply, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(1), "detached processes still hold the reply pipe")
+                    self.assertEqual(os.read(reply, 1), b"")
+            except AssertionError:
+                for pid in pids:
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                raise
+
+    def test_unresponsive_warm_cli_times_out_and_reaps_worker(self):
+        stalled_servers = {
+            "silent": ("import sys, time\nsys.stdin.readline()\ntime.sleep(30)\n", ["--version"]),
+            "mid-response": ("import sys, time\nsys.stdin.readline()\nsys.stdout.write('{\"returncode\":')\nsys.stdout.flush()\ntime.sleep(30)\n", ["--version"]),
+            "blocked-write": ("import time\ntime.sleep(30)\n", ["x" * (1024 * 1024)]),
+        }
+        for case, (script, argv) in stalled_servers.items():
+            with self.subTest(case=case):
+                worker = _WarmCli(server_script=script)
+                self.addCleanup(worker.close, kill=True)
+                process = worker._ensure()
+                command = [sys.executable, str(SCRIPT), *argv]
+                started = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    worker.run(command, argv, os.getcwd(), dict(os.environ), timeout=0.25)
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 1.5)
+                self.assertIsNone(worker.process)
+                self.assertIsNotNone(process.poll())
