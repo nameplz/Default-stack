@@ -1,4 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -6,11 +8,18 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 import unittest
 from urllib.parse import quote
 
 from test_team_up_resume import SCRIPT, THREAD
+
+if str(SCRIPT.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT.parent))
+import team_up
+
+_IN_PROCESS_LOCK = threading.Lock()
 
 
 FIXTURES = Path(__file__).with_name("fixtures") / "worker-exits.json"
@@ -202,9 +211,37 @@ class AutoHostFixture:
         return command, dict(cwd=self.repo, env=dict(self.env, FIXTURE_MODE=mode), text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
+    def invoke_in_process(self, argv, cwd, env):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        previous_cwd = os.getcwd()
+        previous_env = os.environ.copy()
+        try:
+            os.chdir(cwd)
+            os.environ.clear()
+            os.environ.update(env)
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    returncode = team_up.main(argv)
+                except SystemExit as exc:
+                    returncode = exc.code if isinstance(exc.code, int) else 1
+        finally:
+            os.chdir(previous_cwd)
+            os.environ.clear()
+            os.environ.update(previous_env)
+        return subprocess.CompletedProcess(argv, returncode, stdout.getvalue(), stderr.getvalue())
+
     def cli(self, *args, code=0, mode="normal"):
         command, kwargs = self.command(*args, mode=mode)
-        result = subprocess.run(command, **kwargs, timeout=15)
+        in_process = (Path(command[1]).resolve() == SCRIPT.resolve()
+                      and (not args or str(args[0]) != "wait")
+                      and _IN_PROCESS_LOCK.acquire(blocking=False))
+        if in_process:
+            try:
+                result = self.invoke_in_process(command[2:], kwargs["cwd"], kwargs["env"])
+            finally:
+                _IN_PROCESS_LOCK.release()
+        else:
+            result = subprocess.run(command, **kwargs, timeout=15)
         self.assertEqual(result.returncode, code, result.stderr or result.stdout)
         return result.stderr if code else json.loads(result.stdout)
 
