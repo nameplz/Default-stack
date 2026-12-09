@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import io
 import json
@@ -8,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 import tokenize
 
 
@@ -182,9 +184,48 @@ def check_comments(base):
     return errors
 
 
+RAN_TESTS = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+
+
+def run_test_module(name):
+    return name, subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", TESTS, "-p", name],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+
 def check_tests(base):
-    result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", TESTS], cwd=ROOT)
-    return [] if result.returncode == 0 else [f"unittest exited {result.returncode}; fix the failing tests above"]
+    modules = sorted(path.name for path in (ROOT / TESTS).glob("test_*.py"))
+    if not modules:
+        result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", TESTS], cwd=ROOT)
+        return [] if result.returncode == 0 else [f"unittest exited {result.returncode}; fix the failing tests above"]
+    started = time.monotonic()
+    workers = min(len(modules), max(os.cpu_count() or 1, 2))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(run_test_module, modules))
+    elapsed = time.monotonic() - started
+    total = 0
+    failed = []
+    for name, result in results:
+        if result.stdout:
+            sys.stdout.write(result.stdout)
+        match = RAN_TESTS.search(result.stderr)
+        if match:
+            total += int(match.group(1))
+        if result.returncode != 0:
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            failed.append(f"{name} exited {result.returncode}")
+    if failed:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        return [f"unittest failed ({', '.join(failed)}); fix the failing tests above"]
+    noun = "test" if total == 1 else "tests"
+    print(f"----------------------------------------------------------------------\nRan {total} {noun} in {elapsed:.3f}s\n\nOK",
+          flush=True)
+    return []
 
 
 def sandbox_command(action, *args):
