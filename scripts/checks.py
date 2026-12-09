@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import tokenize
+import unittest
 
 
 TESTS = "tests/team-up"
@@ -185,19 +186,46 @@ def check_comments(base):
 
 
 RAN_TESTS = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+UNITTEST_NOISE = re.compile(r"^(?:[.EFsxu]+|-{70}|Ran \d+ tests? in .*|OK(?:\s+\(.*\))?)$")
+
+
+def discovered_test_modules():
+    tests_dir = str((ROOT / TESTS).resolve())
+    suite = unittest.TestLoader().discover(start_dir=tests_dir, top_level_dir=tests_dir)
+    modules = set()
+    stack = [suite]
+    while stack:
+        current = stack.pop()
+        for item in current:
+            if isinstance(item, unittest.TestSuite):
+                stack.append(item)
+            elif item.__class__.__module__ == "unittest.loader":
+                return None
+            else:
+                modules.add(item.__class__.__module__)
+    return sorted(modules)
 
 
 def run_test_module(name):
+    tests_dir = str((ROOT / TESTS).resolve())
+    existing = os.environ.get("PYTHONPATH")
+    pythonpath = f"{tests_dir}{os.pathsep}{existing}" if existing else tests_dir
     return name, subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", TESTS, "-p", name],
+        [sys.executable, "-m", "unittest", name],
         cwd=ROOT,
+        env=dict(os.environ, PYTHONPATH=pythonpath),
         capture_output=True,
         text=True,
     )
 
 
+def extra_stderr(text):
+    lines = [line for line in text.splitlines() if line.strip() and not UNITTEST_NOISE.match(line)]
+    return "\n".join(lines) + "\n" if lines else ""
+
+
 def check_tests(base):
-    modules = sorted(path.name for path in (ROOT / TESTS).glob("test_*.py"))
+    modules = discovered_test_modules()
     if not modules:
         result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", TESTS], cwd=ROOT)
         return [] if result.returncode == 0 else [f"unittest exited {result.returncode}; fix the failing tests above"]
@@ -218,9 +246,13 @@ def check_tests(base):
             if result.stderr:
                 sys.stderr.write(result.stderr)
             failed.append(f"{name} exited {result.returncode}")
+        else:
+            remaining = extra_stderr(result.stderr)
+            if remaining:
+                sys.stderr.write(remaining)
+    sys.stdout.flush()
+    sys.stderr.flush()
     if failed:
-        sys.stdout.flush()
-        sys.stderr.flush()
         return [f"unittest failed ({', '.join(failed)}); fix the failing tests above"]
     noun = "test" if total == 1 else "tests"
     print(f"----------------------------------------------------------------------\nRan {total} {noun} in {elapsed:.3f}s\n\nOK",
