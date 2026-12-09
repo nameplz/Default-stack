@@ -1,9 +1,9 @@
+import atexit
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
-import io
 import json
 import os
 from pathlib import Path
+import select
 import sqlite3
 import subprocess
 import sys
@@ -15,11 +15,108 @@ from urllib.parse import quote
 
 from test_team_up_resume import SCRIPT, THREAD
 
-if str(SCRIPT.parent) not in sys.path:
-    sys.path.insert(0, str(SCRIPT.parent))
+_WARM_CLI_SERVER = """
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sys
+
+proto_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
+proto_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+devnull_r = os.open(os.devnull, os.O_RDONLY)
+devnull_w = os.open(os.devnull, os.O_WRONLY)
+os.dup2(devnull_r, 0)
+os.dup2(devnull_w, 1)
+os.close(devnull_r)
+os.close(devnull_w)
+
+script = sys.argv[1]
+sys.path.insert(0, str(Path(script).resolve().parent))
 import team_up
 
-_IN_PROCESS_LOCK = threading.Lock()
+for line in proto_in:
+    request = json.loads(line)
+    argv = request["argv"]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    sys.argv = [script, *argv]
+    try:
+        os.chdir(request["cwd"])
+        os.environ.clear()
+        os.environ.update(request["env"])
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                returncode = team_up.main(argv)
+            except SystemExit as exc:
+                returncode = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir("/")
+    proto_out.write(json.dumps({"returncode": returncode, "stdout": stdout.getvalue(), "stderr": stderr.getvalue()}) + "\\n")
+    proto_out.flush()
+"""
+
+
+class _WarmCli:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.process = None
+
+    def close(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        try:
+            if process.stdin:
+                process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        if process.stdout:
+            process.stdout.close()
+
+    def _ensure(self):
+        if self.process is None or self.process.poll() is not None:
+            self.close()
+            self.process = subprocess.Popen(
+                [sys.executable, "-c", _WARM_CLI_SERVER, str(SCRIPT)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        return self.process
+
+    def run(self, command, argv, cwd, env, timeout=15):
+        process = self._ensure()
+        try:
+            process.stdin.write(json.dumps({"argv": argv, "cwd": str(cwd), "env": env}) + "\n")
+            process.stdin.flush()
+        except BrokenPipeError:
+            self.close()
+            return subprocess.run(command, cwd=cwd, env=env, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        ready, _, _ = select.select([process.stdout], [], [], timeout)
+        if not ready:
+            process.kill()
+            process.wait()
+            self.close()
+            raise subprocess.TimeoutExpired(command, timeout)
+        line = process.stdout.readline()
+        if not line:
+            self.close()
+            return subprocess.run(command, cwd=cwd, env=env, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        payload = json.loads(line)
+        return subprocess.CompletedProcess(command, payload["returncode"], payload["stdout"], payload["stderr"])
+
+
+_WARM_CLI = _WarmCli()
+atexit.register(_WARM_CLI.close)
 
 
 FIXTURES = Path(__file__).with_name("fixtures") / "worker-exits.json"
@@ -211,35 +308,15 @@ class AutoHostFixture:
         return command, dict(cwd=self.repo, env=dict(self.env, FIXTURE_MODE=mode), text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def invoke_in_process(self, argv, cwd, env):
-        stdout, stderr = io.StringIO(), io.StringIO()
-        previous_cwd = os.getcwd()
-        previous_env = os.environ.copy()
-        try:
-            os.chdir(cwd)
-            os.environ.clear()
-            os.environ.update(env)
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                try:
-                    returncode = team_up.main(argv)
-                except SystemExit as exc:
-                    returncode = exc.code if isinstance(exc.code, int) else 1
-        finally:
-            os.chdir(previous_cwd)
-            os.environ.clear()
-            os.environ.update(previous_env)
-        return subprocess.CompletedProcess(argv, returncode, stdout.getvalue(), stderr.getvalue())
-
     def cli(self, *args, code=0, mode="normal"):
         command, kwargs = self.command(*args, mode=mode)
-        in_process = (Path(command[1]).resolve() == SCRIPT.resolve()
-                      and (not args or str(args[0]) != "wait")
-                      and _IN_PROCESS_LOCK.acquire(blocking=False))
-        if in_process:
+        if (Path(command[1]).resolve() == SCRIPT.resolve()
+                and (not args or str(args[0]) != "wait")
+                and _WARM_CLI.lock.acquire(blocking=False)):
             try:
-                result = self.invoke_in_process(command[2:], kwargs["cwd"], kwargs["env"])
+                result = _WARM_CLI.run(command, command[2:], kwargs["cwd"], kwargs["env"], timeout=15)
             finally:
-                _IN_PROCESS_LOCK.release()
+                _WARM_CLI.lock.release()
         else:
             result = subprocess.run(command, **kwargs, timeout=15)
         self.assertEqual(result.returncode, code, result.stderr or result.stdout)
