@@ -910,7 +910,9 @@ def migrate_v8(box, run):
     expected_after = {**before, "tasks": [{**row, "model": None, "effort": None} for row in before["tasks"]]}
     return {
         "one_init_upgrades_v7_to_v9": old["schema_version"] == 7 and upgrade["schema_version"] == 9
-        and "version 7" in denied.stderr and "version 9" in rejected.stderr,
+        and "version 7" in denied.stderr
+        and "v3~v8 DB는 기존 절대 경로에 `init`을 한 번 실행해 v9로 이관한다." in denied.stderr
+        and "version 9" in rejected.stderr,
         "reservation_and_due_state_preserved": expected_after == current and len(current["due_resumes"]) == 1
         and current["due_resumes"][0]["dispatch_id"] == dispatch and usage_rows == 0,
         "repeat_init_and_integrity": upgrade == repeated and integrity == [("ok",)] and foreign_keys == [],
@@ -1144,8 +1146,9 @@ def auto_continue(box, run):
     )), "the launch failure and abandonment evidence must be captured")
     evidence = {
         "normal-claude", "normal-codex", "normal-cursor", "failure-claude", "failure-codex",
-        "failure-cursor", "slots-1", "slots-2", "deferred-expired", "disabled", "answer-before-exit",
-        "manual-question-follow-up", "agy-question-follow-up", "agy-abnormal-exits", "normal-agy",
+        "failure-cursor", "failure-agy", "slots-1", "slots-2", "deferred-expired", "disabled",
+        "answer-before-exit", "manual-question-follow-up", "agy-question-follow-up",
+        "agy-abnormal-exits", "normal-agy", "grok-question-follow-up", "grok-approval-blocked",
     }
     return {"auto_continue_cli_cases_passed": result.returncode == 0,
             "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}

@@ -4,7 +4,7 @@ The coordinator records decisions with `note <run> <text>`. Each new turn receiv
 
 ## Sub-features
 
-- Record notes and see the Run's note version advance in schema v5.
+- Record notes and see the Run's note version advance in schema v5+.
 - Read the updated snapshot when a Dispatch resumes.
 - Keep notes scoped to their Run and retain full text in `status`.
 
@@ -23,4 +23,4 @@ Run `"$helper" drive "$sandbox" run-notes` after launch and doctor.
 ## Gotchas
 
 - The size limit counts UTF-8 bytes in the brief. The database retains full notes.
-- See [note storage and brief formatting](../../../../plugin/skills/team-up/scripts/team_up.py#L93) and [the coordinator guide](../../../../plugin/references/team-up.md#L31).
+- See [note storage and brief formatting](../../../../plugin/skills/team-up/scripts/team_up.py#L83) and [the coordinator guide](../../../../plugin/references/team-up.md#L31).
