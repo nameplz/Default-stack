@@ -1,14 +1,18 @@
+from functools import partial
 import io
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
+import tempfile
 import tokenize
 
 
 TESTS = "tests/team-up"
+SANDBOX = ".claude/skills/verify/scripts/sandbox.py"
 MANIFESTS = ("plugin/plugin.json", "plugin/.claude-plugin/plugin.json", "plugin/.cursor-plugin/plugin.json")
 BASE_REFS = ("origin/main", "main")
 DIRECTIVE = re.compile(r"#\s*(noqa|type:|pragma|pylint:|fmt:|SPDX-License-Identifier)")
@@ -183,6 +187,33 @@ def check_tests(base):
     return [] if result.returncode == 0 else [f"unittest exited {result.returncode}; fix the failing tests above"]
 
 
+def sandbox_command(action, *args):
+    result = subprocess.run([sys.executable, SANDBOX, action, *args], cwd=ROOT,
+                            env=dict(os.environ, VERIFY_TEAM_UP_PYTHON=sys.executable),
+                            capture_output=True, text=True)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"sandbox {action} exited {result.returncode}: {detail}")
+    return result.stdout.strip()
+
+
+def check_journey(name, evidence, base):
+    try:
+        evidence.mkdir()
+        sandbox = sandbox_command("launch", evidence)
+        try:
+            sandbox_command("doctor", sandbox)
+            sandbox_command("drive", sandbox, name)
+            report = json.loads((evidence / "verdict.json").read_text())
+            if not isinstance(report, dict) or report.get("journey") != name or report.get("verdict") != "PASS":
+                return [f"expected a PASS verdict for {name} in {evidence / 'verdict.json'}"]
+        finally:
+            sandbox_command("cleanup", sandbox)
+    except (OSError, RuntimeError, ValueError) as error:
+        return [f"{error} (evidence: {evidence})"]
+    return []
+
+
 CHECKS = (
     ("compile", check_compile),
     ("json", check_json),
@@ -197,8 +228,15 @@ CHECKS = (
 def main():
     base = merge_base()
     print(f"verify: base {base[:12]}", flush=True)
+    journeys = runpy.run_path(str(ROOT / SANDBOX))["JOURNEYS"]
+    evidence = Path(tempfile.mkdtemp(prefix="verify-team-up-evidence.", dir="/tmp")).resolve()
+    print(f"verify: journey evidence {evidence}", flush=True)
+    checks = CHECKS + tuple((name, partial(check_journey, name, evidence / name)) for name in journeys)
     failed = []
-    for name, check in CHECKS:
+    for name, check in checks:
+        if name == "grok-live":
+            print(f"skip {name} (requires the real Grok CLI)", flush=True)
+            continue
         errors = check(base)
         print(f"{'FAIL' if errors else 'ok  '} {name}", flush=True)
         for error in errors:
