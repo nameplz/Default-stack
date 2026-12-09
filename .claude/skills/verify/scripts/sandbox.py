@@ -111,6 +111,10 @@ class Sandbox:
         init = json.loads((self.evidence / "init.json").read_text())
         if init["db"] != str(self.db) or init["journal_mode"] != "wal":
             raise ValueError(f"unexpected team-up init report: {init}")
+        wal_reset_warning = (f"SQLite {init['sqlite_version']} is affected by the WAL-reset bug. "
+                             "Use a Python build with the fix.")
+        if "warning" in init and init["warning"] != wal_reset_warning:
+            raise ValueError(f"unexpected team-up init warning: {init['warning']!r}")
         manifest = json.loads(self.manifest.read_text())
         if manifest["script_sha256"] != hashlib.sha256(SCRIPT.read_bytes()).hexdigest():
             raise ValueError("team_up.py changed since launch")
