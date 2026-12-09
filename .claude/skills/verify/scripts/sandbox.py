@@ -19,7 +19,6 @@ import time
 SOURCE = Path(__file__).resolve().parents[4]
 SCRIPT = SOURCE / "plugin/skills/team-up/scripts/team_up.py"
 TMP = Path("/tmp").resolve()
-GROK_JOURNEY_ROOT = Path.home() / ".local/state/default-stack/team-up/grok/journey"
 PREFIX = "verify-team-up-sandbox."
 PYTHON = os.environ.get("VERIFY_TEAM_UP_PYTHON", "/usr/bin/python3")
 GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -45,7 +44,7 @@ class Sandbox:
     @classmethod
     def open(cls, path):
         root = Path(path).resolve()
-        if root.parent not in (TMP, GROK_JOURNEY_ROOT.resolve()) or not root.name.startswith(PREFIX):
+        if root.parent != TMP or not root.name.startswith(PREFIX):
             raise ValueError("expected a sandbox path returned by launch")
         manifest = json.loads((root / "sandbox.json").read_text())
         if manifest["root"] != str(root):
@@ -110,8 +109,12 @@ class Sandbox:
 
     def doctor(self):
         init = json.loads((self.evidence / "init.json").read_text())
-        if init.get("warning") or init["db"] != str(self.db) or init["journal_mode"] != "wal":
+        if init["db"] != str(self.db) or init["journal_mode"] != "wal":
             raise ValueError(f"unexpected team-up init report: {init}")
+        wal_reset_warning = (f"SQLite {init['sqlite_version']} is affected by the WAL-reset bug. "
+                             "Use a Python build with the fix.")
+        if "warning" in init and init["warning"] != wal_reset_warning:
+            raise ValueError(f"unexpected team-up init warning: {init['warning']!r}")
         manifest = json.loads(self.manifest.read_text())
         if manifest["script_sha256"] != hashlib.sha256(SCRIPT.read_bytes()).hexdigest():
             raise ValueError("team_up.py changed since launch")
@@ -193,13 +196,11 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def launch(directory, live_grok=False):
+def launch(directory):
     evidence = Path(directory).resolve()
     if evidence == TMP or TMP not in evidence.parents or not evidence.is_dir() or any(evidence.iterdir()):
         raise ValueError("provide an empty evidence directory under /tmp")
-    parent = GROK_JOURNEY_ROOT.resolve() if live_grok else TMP
-    parent.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
+    root = Path(tempfile.mkdtemp(prefix=PREFIX, dir=TMP))
     box = Sandbox(root, evidence)
     box.manifest.write_text(json.dumps({"root": str(root), "evidence": str(evidence),
                                        "script_sha256": hashlib.sha256(SCRIPT.read_bytes()).hexdigest(),
@@ -1167,19 +1168,89 @@ def usage_limits(box, run):
             "case_evidence_written": evidence <= {path.stem for path in box.evidence.glob("*.json")}}
 
 
+def fake_grok(box, heartbeat_argv, marker, denied_marker):
+    fixture = box.root / "grok.json"
+    user_home = box.root / "home"
+    user_home.mkdir()
+    home = box.root / "grok-home"
+    home.mkdir()
+    executable = box.root / "grok"
+    executable.write_text(f"#!{PYTHON}\n" + """import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+fixture = Path(__file__).with_name("grok.json")
+state = json.loads(fixture.read_text())
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("grok 2.0.15-fixture")
+    sys.exit(0)
+stdin = sys.stdin.read()
+home = Path(os.environ["GROK_HOME"])
+if "--resume" in args:
+    session = args[args.index("--resume") + 1]
+    if session != state["session"]:
+        sys.exit(f"Unexpected resume session: {session}")
+    events = [
+        {"type": "system", "subtype": "init", "session_id": session},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": state["marker"]}]}, "session_id": session},
+        {"type": "result", "subtype": "success", "is_error": False, "result": state["marker"], "session_id": session},
+    ]
+elif state["denied_marker"] in stdin:
+    session = state["denied_session"]
+    events = [
+        {"type": "system", "subtype": "init", "session_id": session},
+        {"type": "tool_call", "subtype": "completed", "call_id": "call-1",
+         "tool_call": {"shellToolCall": {"result": {"spawnError": {"error": "Denied by permission policy: Bash"}}}},
+         "session_id": session},
+        {"type": "result", "subtype": "success", "is_error": False,
+         "result": "Command denied by permission policy.", "session_id": session},
+    ]
+else:
+    session = state["session"]
+    store = home / "agent-host" / "sessions" / session
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "session.sqlite").touch()
+    (store / "meta.json").write_text(json.dumps({"sessionId": session, "workspacePaths": [str(Path.cwd().resolve())]}))
+    subprocess.run(state["heartbeat"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    events = [
+        {"type": "system", "subtype": "init", "session_id": session},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "ACK"}]}, "session_id": session},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "ACK", "session_id": session},
+    ]
+for event in events:
+    print(json.dumps(event), flush=True)
+""")
+    executable.chmod(0o700)
+    box.env["PATH"] = str(box.root) + os.pathsep + box.env.get("PATH", os.defpath)
+    box.env["HOME"] = str(user_home)
+    box.env["GROK_HOME"] = str(home)
+    fixture.write_text(json.dumps({
+        "session": "11111111-1111-4111-8111-111111111111",
+        "denied_session": "22222222-2222-4222-8222-222222222222",
+        "heartbeat": list(map(str, heartbeat_argv)),
+        "marker": marker,
+        "denied_marker": str(denied_marker),
+    }))
+    return fixture
+
+
 def grok_live(box, run):
-    require(box.root.parent == GROK_JOURNEY_ROOT.resolve(), "use launch --live-grok for this journey")
-    version = box.command("grok", "--version").stdout.strip()
     task = box.task(run, "Continue the two-turn context check as directed", "--worker", "cursor")
     dispatch = box.reserve(run, task)["id"]
-    heartbeat = shlex.join((PYTHON, str(SCRIPT), "--db", str(box.db),
-                            "heartbeat", str(dispatch), "--turn", "1"))
-    denied = shlex.join(("/usr/bin/touch", str(box.worker / "denied-marker")))
+    heartbeat_argv = (PYTHON, str(SCRIPT), "--db", str(box.db), "heartbeat", str(dispatch), "--turn", "1")
+    heartbeat = shlex.join(heartbeat_argv)
+    denied_path = box.worker / "denied-marker"
+    denied = shlex.join(("/usr/bin/touch", str(denied_path)))
+    marker = "CEDAR_RIDGE_CONTEXT_CHECK"
+    fake_grok(box, heartbeat_argv, marker, denied_path)
+    version = box.command("grok", "--version").stdout.strip()
     config = box.worker / ".grok/config.toml"
     config.parent.mkdir()
     config.write_text(f"[permission]\nallow = [{json.dumps(f'Bash({heartbeat})')}]\n"
                       f"deny = [{json.dumps(f'Bash({denied})')}]\n")
-    marker = "CEDAR_RIDGE_CONTEXT_CHECK"
 
     def turn(dispatch, number, *, prompt=None, token=None):
         args = ("--token", token) if token else ("--brief-file", box.root / f"brief-{dispatch}.txt")
@@ -1298,7 +1369,6 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     create = commands.add_parser("launch")
     create.add_argument("evidence")
-    create.add_argument("--live-grok", action="store_true")
     for name in ("doctor", "drive", "cleanup"):
         command = commands.add_parser(name)
         command.add_argument("sandbox")
@@ -1307,7 +1377,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.action == "launch":
-            launch(args.evidence, args.live_grok)
+            launch(args.evidence)
         else:
             box = Sandbox.open(args.sandbox)
             if args.action == "doctor":

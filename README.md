@@ -164,7 +164,7 @@ Before you call a change done, run the same checks CI runs:
 scripts/verify
 ```
 
-It runs the unit tests and blocks `plugin/` changes without a version bump, links from `plugin/` to files outside it, and new comments. Pull requests to `main` merge only after `verify` passes. The verification skill that drives team-up end to end is in [`.claude/skills/verify/`](.claude/skills/verify/SKILL.md). Agent rules are in [AGENTS.md](AGENTS.md).
+It runs the unit tests, drives all end-to-end team-up journeys in [`.claude/skills/verify/`](.claude/skills/verify/SKILL.md), and blocks `plugin/` changes without a version bump, links from `plugin/` to files outside it, and new comments. Pull requests to `main` merge only after `verify` passes. Agent rules are in [AGENTS.md](AGENTS.md).
 
 ## License
 
