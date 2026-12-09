@@ -192,7 +192,7 @@ SHARD_RUNNER = (
     "tests_dir, index, expected_shards = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); "
     "shards = list(unittest.TestLoader().discover(start_dir=tests_dir, top_level_dir=tests_dir)); "
     "assert len(shards) == expected_shards, f'shard count {len(shards)} != {expected_shards}'; "
-    "result = unittest.TextTestRunner().run(shards[index]); "
+    "result = unittest.TextTestRunner(verbosity=0).run(shards[index]); "
     "sys.exit(0 if result.wasSuccessful() else 1)"
 )
 
